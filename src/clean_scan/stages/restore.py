@@ -9,6 +9,9 @@ import cv2
 import numpy as np
 
 from clean_scan.docres.engine import DocResEngine
+from clean_scan.models import DeblurMode
+
+DEFAULT_DEBLUR_THRESHOLD = 8000.0
 
 
 class Restorer(Protocol):
@@ -200,3 +203,80 @@ def hybrid_restore(
         merged_tiles[idx] = restored_tile
 
     return blend_tiles(h, w, boxes, merged_tiles)
+
+
+def estimate_blur_score(img_bgr: np.ndarray) -> float:
+    """Estimate text sharpness via native-scale Laplacian variance on ink-bearing regions."""
+    if img_bgr.size == 0:
+        return 0.0
+
+    h, w = img_bgr.shape[:2]
+    # Sample a central 1024x1024 crop without resizing so optical blur radius is preserved.
+    if h > 1024 or w > 1024:
+        cy, cx = h // 2, w // 2
+        y0 = max(0, cy - 512)
+        x0 = max(0, cx - 512)
+        roi = img_bgr[y0 : min(h, y0 + 1024), x0 : min(w, x0 + 1024)]
+    else:
+        roi = img_bgr
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
+    paper_bg = float(np.percentile(gray, 85))
+    ink_thresh = max(30.0, paper_bg - 25.0)
+    ink_mask = (gray < ink_thresh).astype(np.uint8)
+    # Dilate slightly so stroke boundary transitions dominate over flat interior ink.
+    ink_mask = cv2.dilate(ink_mask, np.ones((5, 5), np.uint8), iterations=1)
+
+    lap = cv2.Laplacian(gray.astype(np.float32), cv2.CV_32F, ksize=3)
+    region = lap[ink_mask > 0]
+    if region.size >= 32:
+        return float(np.var(region))
+    return float(np.var(lap))
+
+
+def _has_ink(tile_bgr: np.ndarray) -> bool:
+    gray = cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2GRAY) if tile_bgr.ndim == 3 else tile_bgr
+    paper_bg = float(np.percentile(gray, 85))
+    return float(np.mean(gray < max(30.0, paper_bg - 25.0))) >= 0.002
+
+
+def maybe_deblur_image(
+    img_bgr: np.ndarray,
+    engine: DocResEngine | None,
+    *,
+    deblur_mode: DeblurMode = "auto",
+    tile_size: int = 512,
+    tile_overlap: int = 64,
+    blur_threshold: float = DEFAULT_DEBLUR_THRESHOLD,
+) -> tuple[np.ndarray, bool]:
+    """Conditionally run tiled DocRes deblurring when enabled or blur score is below threshold."""
+    if deblur_mode == "off" or engine is None or img_bgr.size == 0:
+        return img_bgr, False
+
+    if deblur_mode == "auto" and estimate_blur_score(img_bgr) >= blur_threshold:
+        # Still allow per-tile deblur if local regions are blurry? Wait: check page first;
+        # if whole page is sharp, skip overhead cleanly; otherwise run per-tile gating.
+        return img_bgr, False
+
+    h, w = img_bgr.shape[:2]
+    boxes = compute_tile_boxes(h, w, tile_size=tile_size, tile_overlap=tile_overlap)
+    tiles = [img_bgr[y0:y1, x0:x1] for y0, y1, x0, x1 in boxes]
+
+    target_indices = [
+        idx
+        for idx, tile in enumerate(tiles)
+        if _has_ink(tile) and (deblur_mode == "on" or estimate_blur_score(tile) < blur_threshold)
+    ]
+    if not target_indices:
+        return img_bgr, False
+
+    selected_tiles = [tiles[idx] for idx in target_indices]
+    deblurred_tiles = engine.restore_tiles_batch(selected_tiles, task="deblurring")
+    if len(deblurred_tiles) != len(target_indices):
+        raise ValueError("DocResEngine returned mismatched number of deblurred tiles.")
+
+    merged = list(tiles)
+    for idx, tile_out in zip(target_indices, deblurred_tiles, strict=True):
+        merged[idx] = tile_out
+
+    return blend_tiles(h, w, boxes, merged), True

@@ -20,6 +20,7 @@ class CanonicalCanvas:
     canvas_height: int
     margin_px: int
     gutter_px: int
+    base_dpi: int = 0
 
 
 def measure_content_bbox(
@@ -63,6 +64,12 @@ def measure_content_bbox(
     return (x0, y0, x1 - x0, y1 - y0)
 
 
+def _page_scale(meta: PageMetadata, base_dpi: int) -> float:
+    if base_dpi <= 0 or meta.effective_dpi <= 0:
+        return 1.0
+    return meta.effective_dpi / float(base_dpi)
+
+
 def compute_canonical_canvas(
     metas: list[PageMetadata],
     config: PipelineConfig,
@@ -72,7 +79,10 @@ def compute_canonical_canvas(
     gutter_px = max(0, round(config.effective_gutter_margin * config.dpi))
 
     non_blank_dims = [
-        (m.content_bbox[2], m.content_bbox[3])
+        (
+            m.content_bbox[2] / _page_scale(m, config.dpi),
+            m.content_bbox[3] / _page_scale(m, config.dpi),
+        )
         for m in metas
         if m.page_type != "blank" and m.content_bbox[2] > 0 and m.content_bbox[3] > 0
     ]
@@ -84,10 +94,12 @@ def compute_canonical_canvas(
         content_h = max(1, int(np.ceil(np.percentile(heights, 95))))
     else:
         fallback_w = max(
-            (m.width_px for m in metas if m.width_px > 0), default=round(8.5 * config.dpi)
+            (round(m.width_px / _page_scale(m, config.dpi)) for m in metas if m.width_px > 0),
+            default=round(8.5 * config.dpi),
         )
         fallback_h = max(
-            (m.height_px for m in metas if m.height_px > 0), default=round(11.0 * config.dpi)
+            (round(m.height_px / _page_scale(m, config.dpi)) for m in metas if m.height_px > 0),
+            default=round(11.0 * config.dpi),
         )
         content_w = max(1, fallback_w - margin_px - gutter_px)
         content_h = max(1, fallback_h - 2 * margin_px)
@@ -99,6 +111,7 @@ def compute_canonical_canvas(
         canvas_height=margin_px + content_h + margin_px,
         margin_px=margin_px,
         gutter_px=gutter_px,
+        base_dpi=config.dpi,
     )
 
 
@@ -108,11 +121,19 @@ def place_on_canvas(
     canvas: CanonicalCanvas,
 ) -> np.ndarray:
     """Pass 2: Place page content onto a pure-white canonical canvas at 1:1 physical scale."""
+    scale = _page_scale(meta, canvas.base_dpi)
+    target_canvas_w = max(1, round(canvas.canvas_width * scale))
+    target_canvas_h = max(1, round(canvas.canvas_height * scale))
+    target_content_w = max(1, round(canvas.content_width * scale))
+    target_content_h = max(1, round(canvas.content_height * scale))
+    target_margin_px = round(canvas.margin_px * scale)
+    target_gutter_px = round(canvas.gutter_px * scale)
+
     is_gray = img.ndim == 2
     if is_gray:
-        out = np.full((canvas.canvas_height, canvas.canvas_width), 255, dtype=np.uint8)
+        out = np.full((target_canvas_h, target_canvas_w), 255, dtype=np.uint8)
     else:
-        out = np.full((canvas.canvas_height, canvas.canvas_width, 3), 255, dtype=np.uint8)
+        out = np.full((target_canvas_h, target_canvas_w, 3), 255, dtype=np.uint8)
 
     x, y, cw, ch = meta.content_bbox
     if meta.page_type == "blank" or cw <= 0 or ch <= 0:
@@ -121,27 +142,27 @@ def place_on_canvas(
     crop = img[y : y + ch, x : x + cw]
 
     # Never stretch short pages; only shrink proportionally if an outlier exceeds the 95th-pct box.
-    if cw > canvas.content_width or ch > canvas.content_height:
-        scale = min(canvas.content_width / float(cw), canvas.content_height / float(ch))
-        new_w = max(1, round(cw * scale))
-        new_h = max(1, round(ch * scale))
+    if cw > target_content_w or ch > target_content_h:
+        shrink = min(target_content_w / float(cw), target_content_h / float(ch))
+        new_w = max(1, round(cw * shrink))
+        new_h = max(1, round(ch * shrink))
         interp = cv2.INTER_NEAREST if is_gray else cv2.INTER_AREA
         crop = cv2.resize(crop, (new_w, new_h), interpolation=interp)
         cw, ch = new_w, new_h
 
     # Odd 1-based pages (even 0-based index) place inner gutter on the left; even pages on right.
     is_odd_page = (meta.page_index % 2) == 0
-    if canvas.gutter_px == canvas.margin_px:
+    if target_gutter_px == target_margin_px:
         # Symmetric margins: center horizontally within the printable box, align top.
-        x_offset = canvas.margin_px + max(0, (canvas.content_width - cw) // 2)
+        x_offset = target_margin_px + max(0, (target_content_w - cw) // 2)
     elif is_odd_page:
-        x_offset = canvas.gutter_px
+        x_offset = target_gutter_px
     else:
-        x_offset = canvas.canvas_width - canvas.gutter_px - cw
+        x_offset = target_canvas_w - target_gutter_px - cw
 
-    y_offset = canvas.margin_px
-    x_offset = max(0, min(x_offset, canvas.canvas_width - cw))
-    y_offset = max(0, min(y_offset, canvas.canvas_height - ch))
+    y_offset = target_margin_px
+    x_offset = max(0, min(x_offset, target_canvas_w - cw))
+    y_offset = max(0, min(y_offset, target_canvas_h - ch))
 
     out[y_offset : y_offset + ch, x_offset : x_offset + cw] = crop
     return out

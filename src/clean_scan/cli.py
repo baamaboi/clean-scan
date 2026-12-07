@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
+import inspect
+import shlex
+import signal
+import threading
 from collections.abc import Callable
 from pathlib import Path
+from types import FrameType
 from typing import cast
 
 import click
 
-from clean_scan.models import BinarizeMode, DewarpMode, PipelineConfig
+from clean_scan.models import (
+    BinarizeMode,
+    DeblurMode,
+    DewarpMode,
+    PipelineConfig,
+    TextEnhanceMode,
+)
 from clean_scan.pipeline import run_pipeline
+from clean_scan.state import PipelinePausedError
 from clean_scan.toc.inject import clear_bookmarks, index_pdf
 from clean_scan.toc.models import TocConfig, TocMethod
 
@@ -206,6 +218,33 @@ def main(ctx: click.Context) -> None:
     help="DocRes geometric dewarping mode.",
 )
 @click.option(
+    "--deblur",
+    type=click.Choice(["auto", "on", "off"], case_sensitive=False),
+    default="auto",
+    show_default=True,
+    help="Conditional DocRes Sobel-guided deblurring on blurry ink regions.",
+)
+@click.option(
+    "--text-enhance",
+    type=click.Choice(["off", "supersample", "neural", "auto"], case_sensitive=False),
+    default="supersample",
+    show_default=True,
+    help="Text sharpness enhancement strategy.",
+)
+@click.option(
+    "--sr-model",
+    default=None,
+    envvar="CLEAN_SCAN_SR_MODEL",
+    type=click.Path(exists=True, dir_okay=False, readable=True, path_type=Path),
+    help="Optional spandrel super-resolution model (.pth/.safetensors) for text enhancement.",
+)
+@click.option(
+    "--figure-sr-model",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False, readable=True, path_type=Path),
+    help="Optional spandrel super-resolution model for figures on mixed/plate pages.",
+)
+@click.option(
     "--tile-size",
     default=512,
     show_default=True,
@@ -263,7 +302,25 @@ def main(ctx: click.Context) -> None:
     "--keep-temp",
     is_flag=True,
     default=False,
-    help="Preserve intermediate stage artifacts in the temporary directory.",
+    help="Preserve intermediate stage artifacts in the work directory.",
+)
+@click.option(
+    "--resume",
+    is_flag=True,
+    default=False,
+    help="Resume an interrupted run from state.jsonl inside the work directory.",
+)
+@click.option(
+    "--work-dir",
+    default=None,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Work directory for state.jsonl and intermediate artifacts.",
+)
+@click.option(
+    "--force-restart",
+    is_flag=True,
+    default=False,
+    help="Wipe existing work directory state and restart from page 1.",
 )
 @_add_toc_options
 def clean_cmd(
@@ -273,6 +330,10 @@ def clean_cmd(
     dpi: int,
     split_spreads: bool,
     dewarp: str,
+    deblur: str,
+    text_enhance: str,
+    sr_model: Path | None,
+    figure_sr_model: Path | None,
     tile_size: int,
     tile_overlap: int,
     binarize: str,
@@ -282,6 +343,9 @@ def clean_cmd(
     workers: int,
     ocr: bool,
     keep_temp: bool,
+    resume: bool,
+    work_dir: Path | None,
+    force_restart: bool,
     toc_pages: str | None,
     toc_method: str,
     body_start: int | None,
@@ -298,6 +362,13 @@ def clean_cmd(
         raise click.BadParameter(
             f"--tile-overlap ({tile_overlap}) must be less than --tile-size ({tile_size}).",
             param_hint="'--tile-overlap'",
+        )
+
+    text_enhance_mode = cast(TextEnhanceMode, text_enhance.lower())
+    if text_enhance_mode == "neural" and sr_model is None:
+        raise click.BadParameter(
+            "Specify --sr-model (or CLEAN_SCAN_SR_MODEL) when using --text-enhance neural.",
+            param_hint="'--sr-model'",
         )
 
     toc_cfg = _build_toc_config(
@@ -322,6 +393,10 @@ def clean_cmd(
         dpi=dpi,
         split_spreads=split_spreads,
         dewarp=cast(DewarpMode, dewarp.lower()),
+        deblur=cast(DeblurMode, deblur.lower()),
+        text_enhance=text_enhance_mode,
+        sr_model=sr_model,
+        figure_sr_model=figure_sr_model,
         tile_size=tile_size,
         tile_overlap=tile_overlap,
         binarize=cast(BinarizeMode, binarize.lower()),
@@ -331,13 +406,58 @@ def clean_cmd(
         workers=workers,
         ocr=ocr,
         keep_temp=keep_temp,
+        work_dir=work_dir,
+        resume=resume,
+        force_restart=force_restart,
         toc=toc_cfg,
     )
 
+    cancel_event = threading.Event()
+    install_sig = threading.current_thread() is threading.main_thread()
+    prev_sigint = signal.getsignal(signal.SIGINT) if install_sig else None
+
+    def _handle_sigint(signum: int, frame: FrameType | None) -> None:
+        del signum, frame
+        if not cancel_event.is_set():
+            cancel_event.set()
+            click.echo(
+                "\nPausing after in-flight pages finish... (press Ctrl+C again to force quit)",
+                err=True,
+            )
+            return
+        if prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
+        raise KeyboardInterrupt
+
+    if install_sig:
+        signal.signal(signal.SIGINT, _handle_sigint)
+
     try:
-        metas, canvas = run_pipeline(config)
+        params = inspect.signature(run_pipeline).parameters
+        if "cancel_event" in params:
+            metas, canvas = run_pipeline(config, cancel_event=cancel_event)
+        else:
+            metas, canvas = run_pipeline(config)
+    except PipelinePausedError as paused:
+        resume_parts = [
+            "clean-scan clean",
+            shlex.quote(str(input_pdf)),
+            shlex.quote(str(target)),
+            "--resume",
+        ]
+        if work_dir is not None:
+            resume_parts.extend(["--work-dir", shlex.quote(str(work_dir))])
+        click.echo(
+            f"\nPaused cleanly at {paused.completed}/{paused.total} "
+            f"(work dir: {paused.work_dir}). Resume with:\n  {' '.join(resume_parts)}",
+            err=True,
+        )
+        raise SystemExit(130) from None
     except ValueError as exc:
         raise click.BadParameter(str(exc)) from exc
+    finally:
+        if install_sig and prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
 
     text_count = sum(1 for m in metas if m.encoded_format == "tiff_g4")
     jpeg_count = len(metas) - text_count

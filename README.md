@@ -4,14 +4,15 @@ Hybrid (deterministic + [DocRes](https://github.com/ZZZHANG-jx/DocRes) neural) s
 
 ## Features
 
-- **Bounded streaming pipeline** (`pipeline.py`): CPU worker pools for PDF rasterization, geometry, segmentation, and encoding feed a single bounded GPU queue and stream intermediates to disk so large books stay within RAM and VRAM limits.
+- **Bounded streaming pipeline** (`pipeline.py`): CPU worker pools for PDF rasterization, geometry, segmentation, and encoding feed a single bounded GPU queue and stream atomic artifacts to disk so large books stay within RAM and VRAM limits.
+- **Pausable, crash-safe & resumable execution (`state.py`)**: Persists per-page progress to a single append-only `state.jsonl` file (`--resume`, `--work-dir`, `--force-restart`) with two-stage `Ctrl+C` graceful pausing, crash-tolerant trailing-line replay, smart Pass 1 vs. Pass 2 invalidation, and pluggable `StateStore` / `cancel_event` / `progress_callback` seams.
 - **Six-stage restoration**:
   1. **Ingest (`stages/ingest.py`)** — Direct BGR rasterization via `pypdfium2` (with pixel-unit MediaBox scaling guard), optional two-page spread splitting along the spine gutter, deterministic dark border cropping, and page classification (`blank`, `text`, `mixed`, `plate`).
   2. **Geometry (`stages/geometry.py`)** — Projection-variance deskewing (`±5°`) and nonlinear text-line curvature-gated DocRes MBD dewarping (`auto|on|off`).
-  3. **Hybrid Restoration (`stages/restore.py`)** — Pluggable `Restorer` interface (`DocResRestorer` default): global low-frequency illumination removal (~1024px) followed by smart-gated, overlapping tile restoration with 2D Hann-window blending.
-  4. **Segmentation (`stages/segment.py`)** — Text vs. illustration separation; OpenCV `float32` Sauvola or DocRes 1-bit binarization + morphological despeckling for text, continuous-tone normalization for graphics.
-  5. **Canvas Normalization (`stages/normalize.py`)** — Two-pass 95th-percentile bounding box sizing and 1:1 physical-scale placement on a pure-white canvas with optional alternating odd/even gutter margins.
-  6. **Compression & Packaging (`stages/compress.py`)** — Lossless CCITT Group 4 TIFF encoding for binary pages and JPEG encoding for mixed/plate pages assembled directly via `img2pdf`, with lossless `pikepdf` bookmark injection and optional `ocrmypdf --optimize 3` for JBIG2 + searchable OCR.
+  3. **Hybrid Restoration (`stages/restore.py` & `stages/enhance.py`)** — Pluggable `Restorer` interface (`DocResRestorer` default): global low-frequency illumination removal (~1024px), smart-gated overlapping tile restoration with 2D Hann-window blending, Laplacian blur-gated DocRes deblurring (`--deblur`), and optional tiled `spandrel` neural super-resolution (`--sr-model`, `--figure-sr-model`).
+  4. **Segmentation (`stages/segment.py`)** — Text vs. illustration separation; default 2x Lanczos supersampled OpenCV `float32` Sauvola binarization (`--text-enhance supersample`, stored at 2x effective DPI with preserved physical page size in inches) or DocRes 1-bit binarization + despeckling for text, continuous-tone normalization for graphics.
+  5. **Canvas Normalization (`stages/normalize.py`)** — Two-pass 95th-percentile bounding box sizing (normalized to physical inches across mixed 1x/2x DPI pages) and 1:1 physical-scale placement on a pure-white canvas with optional alternating odd/even gutter margins.
+  6. **Compression & Packaging (`stages/compress.py`)** — Lossless CCITT Group 4 TIFF encoding for binary pages and JPEG encoding for mixed/plate pages assembled atomically via `img2pdf` (retaining `assembled_raw.pdf` until finalized), with lossless `pikepdf` bookmark injection and optional `ocrmypdf --optimize 3` for JBIG2 + searchable OCR.
 - **Automatic ToC / PDF Bookmarking (`toc/`)**:
   - Works **during cleaning** (extracting from cleaned Stage 4 ToC pages after releasing DocRes VRAM) or **standalone** (`clean-scan index ...`) on existing PDFs without re-encoding image streams.
   - Supports **VLM extraction** (default `qwen3-vl:4b` via OpenAI-compatible vision API such as local Ollama or OpenRouter, with tight whitespace cropping, 1280 px grayscale JPEG encoding, compact JSON wire format, and adaptive context-aware chunking with automatic timeout/overflow chunk splitting), **OCR + layout heuristics** (existing PDF text layer via `pypdfium2` or `tesseract` TSV), and an **editable intermediate file** (`--export-toc` / `--apply-toc`) in JSON or indented text.
@@ -24,6 +25,9 @@ Requires Python 3.12 or 3.13 and [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
 uv sync
+
+# Optional: include spandrel for neural super-resolution (--text-enhance neural / --sr-model)
+uv sync --extra sr
 ```
 
 ### Model Weights & Environment Variables
@@ -32,6 +36,7 @@ DocRes checkpoints are downloaded automatically on first use and cached under `$
 
 - `docres.pkl` (Restormer restoration weights, ~175 MiB) — overridable via `CLEAN_SCAN_MODEL_PATH`
 - `mbd.pkl` (DeepLabv3+ MBD mask weights, ~680 MiB, fetched lazily only when dewarping runs) — overridable via `CLEAN_SCAN_MBD_MODEL_PATH`
+- `CLEAN_SCAN_SR_MODEL` — optional default path to a manually downloaded `spandrel` super-resolution model (`.pth` / `.safetensors`) for `--sr-model` (SR models are not auto-downloaded)
 
 Optional VLM defaults for `--toc-method vlm` can also be set via environment variables:
 
@@ -125,6 +130,10 @@ Part I: Foundations |
 | `--dpi INT` | `300` | Rasterization and output DPI (`>= 72`) |
 | `--split-spreads` | `false` | Split two-page landscape spreads along the spine gutter |
 | `--dewarp [auto\|on\|off]` | `auto` | DocRes geometric dewarping mode |
+| `--deblur [auto\|on\|off]` | `auto` | Conditional DocRes Sobel-guided deblurring on blurry ink regions |
+| `--text-enhance [off\|supersample\|neural\|auto]` | `supersample` | Text sharpness enhancement (`supersample` = 2x Lanczos + 2x Sauvola at 2x effective DPI; `neural` = tiled `spandrel` SR; `auto` = `sr_model` if provided else `supersample`) |
+| `--sr-model PATH` | `None` | Optional `spandrel` SR model (`.pth`/`.safetensors`) for text enhancement (or `CLEAN_SCAN_SR_MODEL`) |
+| `--figure-sr-model PATH` | `None` | Optional `spandrel` SR model for academic figures/line-art on `mixed`/`plate` pages (SSAA downsampled back to target DPI) |
 | `--tile-size INT` | `512` | Tile size in pixels for local restoration (`>= 64`) |
 | `--tile-overlap INT` | `64` | Overlap in pixels between adjacent tiles (`< --tile-size`) |
 | `--binarize [sauvola\|docres\|mixed\|off]` | `mixed` | Binarization strategy for text vs. mixed/plate pages |
@@ -133,7 +142,10 @@ Part I: Foundations |
 | `--device [auto\|cuda\|cpu]` | `auto` | Compute device for DocRes inference |
 | `--workers INT` | `4` | CPU worker threads for ingestion, segmentation, and encoding |
 | `--ocr` | `false` | Run `ocrmypdf --optimize 3` for JBIG2 + OCR layer if `ocrmypdf` is on `PATH` |
-| `--keep-temp` | `false` | Keep intermediate artifacts in the temporary working directory |
+| `--keep-temp` | `false` | Keep intermediate artifacts in the work directory |
+| `--resume` | `false` | Resume an interrupted run from `state.jsonl` (first `Ctrl+C` pauses cleanly after in-flight pages; second `Ctrl+C` force-quits) |
+| `--work-dir PATH` | `<output_stem>.clean_scan_work` | Work directory for `state.jsonl` and intermediate artifacts |
+| `--force-restart` | `false` | Wipe existing work directory state and restart from page 1 |
 
 ### Table of Contents & Bookmarking Options (`clean` and `index`)
 

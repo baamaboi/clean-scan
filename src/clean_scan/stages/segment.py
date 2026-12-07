@@ -7,7 +7,7 @@ from collections.abc import Callable
 import cv2
 import numpy as np
 
-from clean_scan.models import BinarizeMode, PageMetadata
+from clean_scan.models import BinarizeMode, PageMetadata, TextEnhanceMode
 
 
 def compute_graphics_mask(img_bgr: np.ndarray) -> np.ndarray:
@@ -98,14 +98,30 @@ def sauvola_threshold(
     return mean
 
 
-def sauvola_binarize(img_bgr: np.ndarray, dpi: int = 300) -> np.ndarray:
-    """Binarize a BGR page image using Sauvola local thresholding + dust despeckling."""
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+def sauvola_binarize_gray(gray: np.ndarray, dpi: int = 300) -> np.ndarray:
+    """Binarize a grayscale image using Sauvola local thresholding + dust despeckling."""
     window_size = max(15, int(dpi * 0.12) | 1)
     thresh = sauvola_threshold(gray, window_size=window_size, k=0.2)
     binary = np.where(gray > thresh, 255, 0).astype(np.uint8)
     max_dust = max(2, int((dpi / 300.0) ** 2 * 3))
     return despeckle_binary(binary, max_dust_area=max_dust)
+
+
+def sauvola_binarize(img_bgr: np.ndarray, dpi: int = 300) -> np.ndarray:
+    """Binarize a BGR page image using Sauvola local thresholding + dust despeckling."""
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
+    return sauvola_binarize_gray(gray, dpi=dpi)
+
+
+def sauvola_binarize_supersampled(
+    img_bgr: np.ndarray, dpi: int = 300, scale: int = 2
+) -> np.ndarray:
+    """Upscale grayscale text ``scale``x via Lanczos and binarize at ``dpi * scale``."""
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
+    if scale > 1:
+        h, w = gray.shape[:2]
+        gray = cv2.resize(gray, (w * scale, h * scale), interpolation=cv2.INTER_LANCZOS4)
+    return sauvola_binarize_gray(gray, dpi=dpi * scale)
 
 
 def normalize_graphics(img_bgr: np.ndarray, gamma: float = 0.95) -> np.ndarray:
@@ -128,40 +144,71 @@ def segment_and_binarize(
     binarize_mode: BinarizeMode,
     *,
     dpi: int = 300,
+    text_enhance: TextEnhanceMode = "supersample",
+    pre_upscaled_scale: int = 1,
     docres_binarize_fn: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Run layout segmentation and text/graphics track processing.
 
     Returns ``(output_image, is_binary)`` where ``output_image`` is 2D uint8 (0/255)
-    when ``is_binary`` is True, or 3D BGR uint8 when False.
+    when ``is_binary`` is True, or 3D BGR uint8 when False. Updates ``meta.effective_dpi``.
     """
     h, w = img_bgr.shape[:2]
+    upscale_factor = max(1, pre_upscaled_scale)
 
     if meta.page_type == "blank":
+        meta.effective_dpi = dpi
         if binarize_mode == "off":
             return np.full((h, w, 3), 255, dtype=np.uint8), False
         return np.full((h, w), 255, dtype=np.uint8), True
 
     if binarize_mode == "off" or meta.page_type == "plate":
+        meta.effective_dpi = dpi * upscale_factor
         return normalize_graphics(img_bgr), False
 
     if binarize_mode == "docres":
         if docres_binarize_fn is None:
             raise ValueError("docres_binarize_fn is required when binarize='docres'")
         binary = docres_binarize_fn(img_bgr)
-        max_dust = max(2, int((dpi / 300.0) ** 2 * 3))
+        eff_dpi = dpi * upscale_factor
+        meta.effective_dpi = eff_dpi
+        max_dust = max(2, int((eff_dpi / 300.0) ** 2 * 3))
         return despeckle_binary(binary, max_dust_area=max_dust), True
 
-    if binarize_mode == "sauvola" or meta.page_type == "text":
-        return sauvola_binarize(img_bgr, dpi=dpi), True
+    use_supersample = text_enhance == "supersample" or text_enhance == "auto"
 
-    # Mixed content: 1-bit crisp text composited with normalized continuous-tone graphics.
+    def _binarize_text_layer(src_bgr: np.ndarray) -> tuple[np.ndarray, int]:
+        if upscale_factor > 1:
+            eff = dpi * upscale_factor
+            return sauvola_binarize(src_bgr, dpi=eff), eff
+        if text_enhance == "neural":
+            # 1x SR model already enhanced the text; apply 2x Sauvola for crisp 1-bit edges.
+            return sauvola_binarize_supersampled(src_bgr, dpi=dpi, scale=2), dpi * 2
+        if use_supersample:
+            return sauvola_binarize_supersampled(src_bgr, dpi=dpi, scale=2), dpi * 2
+        return sauvola_binarize(src_bgr, dpi=dpi), dpi
+
+    if binarize_mode == "sauvola" or meta.page_type == "text":
+        text_bin, eff_dpi = _binarize_text_layer(img_bgr)
+        meta.effective_dpi = eff_dpi
+        return text_bin, True
+
+    # Mixed content: graphics at target DPI + supersampled/anti-aliased text region composited cleanly.
     gfx_mask = compute_graphics_mask(img_bgr)
     if not np.any(gfx_mask):
-        return sauvola_binarize(img_bgr, dpi=dpi), True
+        text_bin, eff_dpi = _binarize_text_layer(img_bgr)
+        meta.effective_dpi = eff_dpi
+        return text_bin, True
 
-    text_bin = sauvola_binarize(img_bgr, dpi=dpi)
+    meta.effective_dpi = dpi
     composited = normalize_graphics(img_bgr)
     text_mask = gfx_mask == 0
-    composited[text_mask] = text_bin[text_mask, None]
+    text_bin, eff_dpi = _binarize_text_layer(img_bgr)
+    if text_bin.shape[:2] != (h, w):
+        # Downsample higher-res binary text mask onto base DPI canvas via AREA interpolation
+        # so text strokes gain anti-aliasing while preserving 1:1 physical alignment with graphics.
+        text_aa = cv2.resize(text_bin, (w, h), interpolation=cv2.INTER_AREA)
+    else:
+        text_aa = text_bin
+    composited[text_mask] = text_aa[text_mask, None]
     return composited, False

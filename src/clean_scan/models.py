@@ -9,6 +9,8 @@ from typing import Literal
 from clean_scan.toc.models import TocConfig
 
 DewarpMode = Literal["auto", "on", "off"]
+DeblurMode = Literal["auto", "on", "off"]
+TextEnhanceMode = Literal["off", "supersample", "neural", "auto"]
 BinarizeMode = Literal["sauvola", "docres", "mixed", "off"]
 PageType = Literal["blank", "text", "mixed", "plate"]
 PageSide = Literal["full", "left", "right"]
@@ -25,6 +27,10 @@ class PipelineConfig:
     dpi: int = 300
     split_spreads: bool = False
     dewarp: DewarpMode = "auto"
+    deblur: DeblurMode = "auto"
+    text_enhance: TextEnhanceMode = "supersample"
+    sr_model: Path | None = None
+    figure_sr_model: Path | None = None
     tile_size: int = 512
     tile_overlap: int = 64
     binarize: BinarizeMode = "mixed"
@@ -35,6 +41,9 @@ class PipelineConfig:
     ocr: bool = False
     keep_temp: bool = False
     temp_dir: Path | None = None
+    work_dir: Path | None = None
+    resume: bool = False
+    force_restart: bool = False
     toc: TocConfig | None = None
 
     @property
@@ -62,6 +71,8 @@ class PageMetadata:
     is_binary: bool = False
     width_px: int = 0
     height_px: int = 0
+    effective_dpi: int = 0
     content_bbox: tuple[int, int, int, int] = (0, 0, 0, 0)
     skew_angle: float = 0.0
     dewarped: bool = False
+    deblurred: bool = False

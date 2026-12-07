@@ -8,7 +8,9 @@ build/
 *.egg-info/
 .DS_Store
 
-# Local book PDFs and scratch ToC exports
+# Local book PDFs, model weights, and scratch ToC exports
 *.pdf
+*.pth
+*.safetensors
 /toc*.json
 /toc*.txt

@@ -21,6 +21,9 @@ dependencies = [
 [project.scripts]
 clean-scan = "clean_scan.cli:main"
 
+[project.optional-dependencies]
+sr = ["spandrel>=0.4.0"]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
