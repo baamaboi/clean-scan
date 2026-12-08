@@ -1,8 +1,6 @@
-"""Stage 4: Layout segmentation, Sauvola/DocRes binarization, despeckling, and graphics preservation."""
+"""Stage 4: Layout segmentation, Sauvola binarization, despeckling, and graphics preservation."""
 
 from __future__ import annotations
-
-from collections.abc import Callable
 
 import cv2
 import numpy as np
@@ -146,7 +144,6 @@ def segment_and_binarize(
     dpi: int = 300,
     text_enhance: TextEnhanceMode = "supersample",
     pre_upscaled_scale: int = 1,
-    docres_binarize_fn: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Run layout segmentation and text/graphics track processing.
 
@@ -167,24 +164,14 @@ def segment_and_binarize(
         return normalize_graphics(img_bgr), False
 
     if binarize_mode == "docres":
-        if docres_binarize_fn is None:
-            raise ValueError("docres_binarize_fn is required when binarize='docres'")
-        binary = docres_binarize_fn(img_bgr)
-        eff_dpi = dpi * upscale_factor
-        meta.effective_dpi = eff_dpi
-        max_dust = max(2, int((eff_dpi / 300.0) ** 2 * 3))
-        return despeckle_binary(binary, max_dust_area=max_dust), True
-
-    use_supersample = text_enhance == "supersample" or text_enhance == "auto"
+        raise ValueError("binarize='docres' pages are binarized on the GPU before segmentation.")
 
     def _binarize_text_layer(src_bgr: np.ndarray) -> tuple[np.ndarray, int]:
         if upscale_factor > 1:
             eff = dpi * upscale_factor
             return sauvola_binarize(src_bgr, dpi=eff), eff
-        if text_enhance == "neural":
-            # 1x SR model already enhanced the text; apply 2x Sauvola for crisp 1-bit edges.
-            return sauvola_binarize_supersampled(src_bgr, dpi=dpi, scale=2), dpi * 2
-        if use_supersample:
+        if text_enhance != "off":
+            # Also covers a 1x neural SR model: 2x Sauvola gives crisp 1-bit edges.
             return sauvola_binarize_supersampled(src_bgr, dpi=dpi, scale=2), dpi * 2
         return sauvola_binarize(src_bgr, dpi=dpi), dpi
 

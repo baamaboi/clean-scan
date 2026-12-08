@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from io import BytesIO
 from pathlib import Path
 
@@ -93,7 +94,7 @@ def test_run_pipeline_text_and_plate_end_to_end(tmp_path: Path) -> None:
 def test_run_pipeline_split_spreads_and_keep_temp(tmp_path: Path) -> None:
     in_pdf = tmp_path / "spreads.pdf"
     out_pdf = tmp_path / "split_out.pdf"
-    temp_dir = tmp_path / "work"
+    work_dir = tmp_path / "work"
     _create_book_pdf(in_pdf, landscape_spread=True)
 
     cfg = PipelineConfig(
@@ -107,23 +108,23 @@ def test_run_pipeline_split_spreads_and_keep_temp(tmp_path: Path) -> None:
         tile_overlap=32,
         binarize="sauvola",
         keep_temp=True,
-        temp_dir=temp_dir,
+        work_dir=work_dir,
         workers=2,
     )
     metas, _ = run_pipeline(cfg, restorer=_IdentityRestorer())
 
     assert len(metas) == 2
     assert [m.side for m in metas] == ["left", "right"]
-    assert (temp_dir / "segmented" / "page_00000.png").is_file()
-    assert (temp_dir / "encoded" / "page_00001.tiff").is_file()
+    assert (work_dir / "segmented" / "page_00000.png").is_file()
+    assert (work_dir / "encoded" / "page_00001.tiff").is_file()
 
 
 def test_cli_flags_and_validation(tmp_path: Path, monkeypatch) -> None:
     in_pdf = tmp_path / "cli_book.pdf"
     _create_book_pdf(in_pdf, landscape_spread=False)
 
-    def _fake_run_pipeline(config: PipelineConfig):
-        return run_pipeline(config, restorer=_IdentityRestorer())
+    def _fake_run_pipeline(config: PipelineConfig, cancel_event: threading.Event | None = None):
+        return run_pipeline(config, restorer=_IdentityRestorer(), cancel_event=cancel_event)
 
     monkeypatch.setattr("clean_scan.cli.run_pipeline", _fake_run_pipeline)
 

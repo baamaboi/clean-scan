@@ -105,19 +105,31 @@ class SpandrelEnhancer:
         *,
         tile_size: int = 512,
         tile_overlap: int = 64,
+        out_scale: int | None = None,
     ) -> np.ndarray:
-        """Run tiled neural enhancement across ``img_bgr`` with 2D Hann blending."""
+        """Run tiled neural enhancement with 2D Hann blending, returning ``out_scale`` x size.
+
+        ``out_scale`` defaults to the model's own scale.
+        """
         if img_bgr.size == 0:
             return img_bgr
 
+        scale = self.scale if out_scale is None else out_scale
         h, w = img_bgr.shape[:2]
         boxes = compute_tile_boxes(h, w, tile_size=tile_size, tile_overlap=tile_overlap)
-        out_tiles = [self._infer_tile(img_bgr[y0:y1, x0:x1]) for y0, y1, x0, x1 in boxes]
+        out_tiles: list[np.ndarray] = []
+        for y0, y1, x0, x1 in boxes:
+            tile = self._infer_tile(img_bgr[y0:y1, x0:x1])
+            if scale != self.scale:
+                # Shrink each tile now so no full-page buffer is ever held at the model's scale.
+                tile = cv2.resize(
+                    tile, ((x1 - x0) * scale, (y1 - y0) * scale), interpolation=cv2.INTER_AREA
+                )
+            out_tiles.append(tile)
         scaled_boxes = [
-            (y0 * self.scale, y1 * self.scale, x0 * self.scale, x1 * self.scale)
-            for y0, y1, x0, x1 in boxes
+            (y0 * scale, y1 * scale, x0 * scale, x1 * scale) for y0, y1, x0, x1 in boxes
         ]
-        return blend_tiles(h * self.scale, w * self.scale, scaled_boxes, out_tiles)
+        return blend_tiles(h * scale, w * scale, scaled_boxes, out_tiles)
 
 
 def enhance_figures_ssaa(
@@ -133,29 +145,26 @@ def enhance_figures_ssaa(
     if img_bgr.size == 0 or page_type not in ("plate", "mixed"):
         return img_bgr
 
-    h, w = img_bgr.shape[:2]
     if page_type == "plate":
-        enhanced = enhancer.enhance_image(img_bgr, tile_size=tile_size, tile_overlap=tile_overlap)
-        if enhanced.shape[:2] != (h, w):
-            return cv2.resize(enhanced, (w, h), interpolation=cv2.INTER_AREA)
-        return enhanced
+        return enhancer.enhance_image(
+            img_bgr, tile_size=tile_size, tile_overlap=tile_overlap, out_scale=1
+        )
 
     mask = gfx_mask if gfx_mask is not None else compute_graphics_mask(img_bgr)
     ys, xs = np.nonzero(mask > 0)
     if ys.size == 0 or xs.size == 0:
         return img_bgr
 
+    h, w = img_bgr.shape[:2]
     pad = min(16, max(4, tile_overlap // 2))
     y0 = max(0, int(ys.min()) - pad)
     y1 = min(h, int(ys.max()) + 1 + pad)
     x0 = max(0, int(xs.min()) - pad)
     x1 = min(w, int(xs.max()) + 1 + pad)
 
-    roi = img_bgr[y0:y1, x0:x1]
-    roi_h, roi_w = roi.shape[:2]
-    roi_sr = enhancer.enhance_image(roi, tile_size=tile_size, tile_overlap=tile_overlap)
-    if roi_sr.shape[:2] != (roi_h, roi_w):
-        roi_sr = cv2.resize(roi_sr, (roi_w, roi_h), interpolation=cv2.INTER_AREA)
+    roi_sr = enhancer.enhance_image(
+        img_bgr[y0:y1, x0:x1], tile_size=tile_size, tile_overlap=tile_overlap, out_scale=1
+    )
 
     out = img_bgr.copy()
     roi_mask = mask[y0:y1, x0:x1] > 0

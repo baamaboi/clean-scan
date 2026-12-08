@@ -1,10 +1,7 @@
-"""DocRes inference engine supporting all restoration tasks and batched tile inference."""
+"""DocRes inference engine for deshadowing, deblurring, binarization, and dewarping."""
 
 from __future__ import annotations
 
-import os
-import shutil
-import urllib.request
 from collections import OrderedDict
 from pathlib import Path
 from typing import Literal
@@ -12,64 +9,25 @@ from typing import Literal
 import cv2
 import numpy as np
 import torch
-from PIL import Image
-from skimage.filters import threshold_sauvola
-from tqdm import tqdm
 
 from clean_scan.docres.mbd import MBDMaskPredictor
 from clean_scan.docres.restormer import Restormer
+from clean_scan.docres.weights import cache_path, download_once
+from clean_scan.stages.segment import sauvola_threshold
 
-DOCRES_WEIGHTS_URL = "https://huggingface.co/DaVinciCode/doctra-docres-main/resolve/main/docres.pkl"
+# Pinned to a commit and verified by SHA-256, so a changed upstream file is never loaded.
+DOCRES_WEIGHTS_URL = (
+    "https://huggingface.co/DaVinciCode/doctra-docres-main/resolve/"
+    "1e63badacc1b20489c0c29b12437c98bda51b12e/docres.pkl"
+)
+DOCRES_WEIGHTS_SHA256 = "1d6a89d754fe1e58ffd1865eab0ef3f03344798d39197b2d9a77ce4fbc8c02fd"
 _FALLBACK_INFER_SIZES = (896, 768, 640, 512)
-
-DocResTask = Literal[
-    "appearance",
-    "deshadowing",
-    "deblurring",
-    "binarization",
-    "dewarping",
-    "end2end",
-]
-
-
-def default_weights_path() -> Path:
-    """Return the default cache path for the DocRes checkpoint."""
-    env_path = os.environ.get("CLEAN_SCAN_MODEL_PATH")
-    if env_path:
-        return Path(env_path).expanduser()
-    cache_home = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    return cache_home / "clean_scan" / "docres.pkl"
 
 
 def ensure_weights(weights_path: Path | None = None) -> Path:
     """Ensure the DocRes model weights exist locally, downloading if missing."""
-    target = weights_path or default_weights_path()
-    if target.is_file() and target.stat().st_size > 0:
-        return target
-
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_suffix(".pkl.part")
-    try:
-        with urllib.request.urlopen(DOCRES_WEIGHTS_URL) as response:
-            total = int(response.headers.get("Content-Length", 0)) or None
-            with (
-                tmp_path.open("wb") as out_file,
-                tqdm(
-                    total=total,
-                    unit="B",
-                    unit_scale=True,
-                    unit_divisor=1024,
-                    desc="Downloading docres.pkl",
-                ) as bar,
-            ):
-                while chunk := response.read(1024 * 64):
-                    out_file.write(chunk)
-                    bar.update(len(chunk))
-        shutil.move(str(tmp_path), str(target))
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    return target
+    target = weights_path or cache_path("CLEAN_SCAN_MODEL_PATH", "docres.pkl")
+    return download_once(DOCRES_WEIGHTS_URL, target, DOCRES_WEIGHTS_SHA256)
 
 
 def _strip_module_prefix(state_dict: dict[str, torch.Tensor]) -> OrderedDict[str, torch.Tensor]:
@@ -145,7 +103,7 @@ def _sauvola_mod_binarization(img_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarr
     n2 = max(3, int(0.10 * min(img_bgr.shape[0], img_bgr.shape[1])) | 1)
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr.copy()
 
-    t1 = threshold_sauvola(gray, window_size=n1, k=0.5)
+    t1 = sauvola_threshold(gray, window_size=n1, k=0.5)
     max_val = float(np.amax(gray))
     c_arr = np.zeros_like(t1, dtype=np.float32)
     mask = gray > t1
@@ -154,7 +112,7 @@ def _sauvola_mod_binarization(img_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarr
     c_arr[mask] = (gray[mask] - t1[mask]) / denom
     new_in = np.clip(c_arr * 255.0, 0, 255).astype(np.uint8)
 
-    t2 = threshold_sauvola(new_in, window_size=n2, k=0.5)
+    t2 = sauvola_threshold(new_in, window_size=n2, k=0.5)
     binary = np.where(new_in > t2, 255, 0).astype(np.uint8)
     return binary, t2
 
@@ -183,8 +141,10 @@ def binarization_prompt(img_bgr: np.ndarray) -> np.ndarray:
 
 
 def resolve_device(device: str | torch.device | None = None) -> torch.device:
-    """Resolve user device preference ('auto', 'cuda', 'cpu', or None)."""
+    """Resolve user device preference ('auto', 'cuda', 'mps', 'cpu', or None)."""
     if device is None or device == "auto":
+        # shortcut: auto never picks Apple MPS (2x slower than CPU at 512 px tiles on an
+        # 8 GB M2); add it once measured faster at default settings on typical Macs.
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(device)
 
@@ -215,7 +175,7 @@ class DocResEngine:
             LayerNorm_type="WithBias",
             dual_pixel_task=True,
         )
-        checkpoint = torch.load(resolved_weights, map_location=self.device, weights_only=False)
+        checkpoint = torch.load(resolved_weights, map_location=self.device, weights_only=True)
         state = checkpoint.get("model_state", checkpoint)
         model.load_state_dict(_strip_module_prefix(state))
         model.eval()
@@ -247,13 +207,9 @@ class DocResEngine:
             if force_float and self._use_half:
                 self.model = self.model.half()
 
-    def _run_global_illumination_task(
-        self,
-        img_bgr: np.ndarray,
-        task: Literal["appearance", "deshadowing"],
-    ) -> np.ndarray:
-        prompt = appearance_prompt(img_bgr) if task == "appearance" else deshadow_prompt(img_bgr)
-        combined_full = np.concatenate((img_bgr, prompt), axis=-1)
+    def deshadow(self, img_bgr: np.ndarray) -> np.ndarray:
+        """Run DocRes deshadowing on a BGR image, shrinking the input on GPU out-of-memory."""
+        combined_full = np.concatenate((img_bgr, deshadow_prompt(img_bgr)), axis=-1)
 
         last_oom: torch.OutOfMemoryError | None = None
         for max_size in _FALLBACK_INFER_SIZES:
@@ -301,27 +257,6 @@ class DocResEngine:
         out_f32 /= illumination_map
         np.clip(out_f32, 0.0, 255.0, out=out_f32)
         return out_f32.astype(np.uint8)
-
-    def appearance(self, img_bgr: np.ndarray) -> np.ndarray:
-        """Run DocRes appearance enhancement on a BGR image."""
-        return self._run_global_illumination_task(img_bgr, "appearance")
-
-    def deshadow(self, img_bgr: np.ndarray) -> np.ndarray:
-        """Run DocRes deshadowing on a BGR image."""
-        return self._run_global_illumination_task(img_bgr, "deshadowing")
-
-    def deblur(self, img_bgr: np.ndarray) -> np.ndarray:
-        """Run DocRes deblurring on a BGR image."""
-        padded, pad_h, pad_w = _stride_integral(img_bgr, stride=8)
-        prompt = deblur_prompt(padded)
-        combined = np.concatenate((padded, prompt), axis=-1)
-        tensor = torch.from_numpy((combined / 255.0).transpose(2, 0, 1)).unsqueeze(0)
-        pred = self._forward_tensor(tensor)
-        pred_u8 = (
-            (pred[0].clamp(0.0, 1.0).float() * 255.0).to(torch.uint8).permute(1, 2, 0).cpu().numpy()
-        )
-        del tensor, pred
-        return pred_u8[pad_h:, pad_w:]
 
     def binarize(self, img_bgr: np.ndarray) -> np.ndarray:
         """Run DocRes binarization on a BGR image, returning a 2D uint8 mask (0 or 255)."""
@@ -390,19 +325,13 @@ class DocResEngine:
             borderValue=(255, 255, 255),
         )
 
-    def end2end(self, img_bgr: np.ndarray) -> np.ndarray:
-        """Run DocRes end-to-end restoration (dewarp -> deshadow -> appearance)."""
-        step1 = self.dewarp(img_bgr)
-        step2 = self.deshadow(step1)
-        return self.appearance(step2)
-
     def restore_tiles_batch(
         self,
         tiles_bgr: list[np.ndarray],
         task: Literal["appearance", "deshadowing", "deblurring"] = "appearance",
         batch_size: int = 2,
     ) -> list[np.ndarray]:
-        """Run lazy micro-batched DocRes inference on BGR tiles."""
+        """Run lazy micro-batched DocRes inference on same-shape BGR tiles."""
         if not tiles_bgr:
             return []
 
@@ -417,12 +346,9 @@ class DocResEngine:
         cur_bs = max(1, batch_size)
         while idx < len(tiles_bgr):
             raw_chunk = tiles_bgr[idx : idx + cur_bs]
-            target_hw = raw_chunk[0].shape[:2]
-            same_hw_tiles = [tile for tile in raw_chunk if tile.shape[:2] == target_hw]
-
             batch_inputs: list[np.ndarray] = []
             pads: list[tuple[int, int]] = []
-            for tile in same_hw_tiles:
+            for tile in raw_chunk:
                 padded, pad_h, pad_w = _stride_integral(tile, stride=8)
                 prompt = prompt_fn(padded)
                 combined = np.concatenate((padded, prompt), axis=-1)
@@ -445,7 +371,7 @@ class DocResEngine:
                 del tensor, pred
                 for out_arr, (pad_h, pad_w) in zip(pred_u8, pads, strict=True):
                     results.append(out_arr[pad_h:, pad_w:])
-                idx += len(same_hw_tiles)
+                idx += len(raw_chunk)
             except torch.OutOfMemoryError:
                 del tensor
                 if self.device.type == "cuda":
@@ -456,22 +382,3 @@ class DocResEngine:
                     raise
 
         return results
-
-
-class DocResCleaner:
-    """Compatibility wrapper around ``DocResEngine`` for PIL image cleaning."""
-
-    def __init__(
-        self,
-        weights_path: Path | None = None,
-        device: str | torch.device | None = None,
-    ) -> None:
-        self.engine = DocResEngine(weights_path=weights_path, device=device)
-
-    def clean_image(self, image: Image.Image) -> Image.Image:
-        """Clean a single RGB PIL page image and return the restored RGB PIL image."""
-        rgb = np.asarray(image.convert("RGB"))
-        img_bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        out_bgr = self.engine.appearance(img_bgr)
-        out_rgb = cv2.cvtColor(out_bgr, cv2.COLOR_BGR2RGB)
-        return Image.fromarray(out_rgb)

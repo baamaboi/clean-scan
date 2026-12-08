@@ -15,7 +15,6 @@ dependencies = [
     { name = "pikepdf" },
     { name = "pillow" },
     { name = "pypdfium2" },
-    { name = "scikit-image" },
     { name = "torch" },
     { name = "tqdm" },
 ]
@@ -30,6 +29,7 @@ dev = [
     { name = "pyrefly" },
     { name = "pytest" },
     { name = "ruff" },
+    { name = "scikit-image" },
     { name = "types-tqdm" },
 ]
 
@@ -43,7 +43,6 @@ requires-dist = [
     { name = "pikepdf", specifier = ">=10.0.0" },
     { name = "pillow", specifier = ">=10.2.0" },
     { name = "pypdfium2", specifier = ">=4.30.0" },
-    { name = "scikit-image", specifier = ">=0.22.0" },
     { name = "spandrel", marker = "extra == 'sr'", specifier = ">=0.4.0" },
     { name = "torch", specifier = ">=2.2.0" },
     { name = "tqdm", specifier = ">=4.66.0" },
@@ -55,6 +54,7 @@ dev = [
     { name = "pyrefly", specifier = ">=0.16.0" },
     { name = "pytest", specifier = ">=8.0.0" },
     { name = "ruff", specifier = ">=0.9.0" },
+    { name = "scikit-image", specifier = ">=0.22.0" },
     { name = "types-tqdm", specifier = ">=4.67.0" },
 ]
 

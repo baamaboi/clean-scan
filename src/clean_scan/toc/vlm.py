@@ -8,6 +8,7 @@ import math
 import os
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -19,7 +20,6 @@ from clean_scan.toc.validate import coerce_printed_page, validate_toc_entries
 
 DEFAULT_VLM_URL = "http://localhost:11434/v1"
 DEFAULT_VLM_MODEL = "qwen3-vl:4b"
-DEFAULT_VLM_MAX_CONTEXT = 4096
 _MAX_IMAGE_LONG_EDGE = 1280
 _CROP_PADDING_PX = 16
 _CONTEXT_RESERVE_FRAC = 0.45
@@ -83,12 +83,6 @@ def _prepare_vlm_image(
         raise ValueError("Failed to encode ToC page image for VLM request.")
     b64 = base64.b64encode(encoded.tobytes()).decode("ascii")
     return f"data:image/jpeg;base64,{b64}", out_w, out_h
-
-
-def encode_image_for_vlm(img: np.ndarray, *, max_long_edge: int = _MAX_IMAGE_LONG_EDGE) -> str:
-    """Tight-crop whitespace, resize to <= ``max_long_edge``, and return grayscale JPEG data URL."""
-    data_url, _, _ = _prepare_vlm_image(img, max_long_edge=max_long_edge)
-    return data_url
 
 
 def estimate_vision_tokens(width: int, height: int) -> int:
@@ -178,14 +172,11 @@ class VlmTocExtractor:
             config.vlm_url or os.environ.get("CLEAN_SCAN_VLM_URL") or DEFAULT_VLM_URL
         ).rstrip("/")
         model = config.vlm_model or os.environ.get("CLEAN_SCAN_VLM_MODEL") or DEFAULT_VLM_MODEL
-        api_key = (
-            config.vlm_api_key
-            or os.environ.get("CLEAN_SCAN_VLM_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-        )
+        api_key = config.vlm_api_key or os.environ.get("CLEAN_SCAN_VLM_API_KEY")
+        # OPENAI_API_KEY is an OpenAI secret; never send it to any other host.
+        if not api_key and urllib.parse.urlparse(base_url).hostname == "api.openai.com":
+            api_key = os.environ.get("OPENAI_API_KEY")
         max_context = config.vlm_max_context
-        if max_context == DEFAULT_VLM_MAX_CONTEXT and os.environ.get("CLEAN_SCAN_VLM_MAX_CONTEXT"):
-            max_context = int(os.environ["CLEAN_SCAN_VLM_MAX_CONTEXT"])
         if max_context <= 0:
             raise ValueError("vlm_max_context must be positive.")
 

@@ -36,7 +36,7 @@ from clean_scan.toc.validate import normalize_math_title
 from clean_scan.toc.vlm import (
     DEFAULT_VLM_MODEL,
     VlmTocExtractor,
-    encode_image_for_vlm,
+    _prepare_vlm_image,
     parse_vlm_json_response,
 )
 
@@ -118,6 +118,7 @@ def test_vlm_json_parsing_clamping_and_monotonic_warning() -> None:
 
 def test_vlm_extractor_http_request_mock(monkeypatch) -> None:
     captured: dict[str, object] = {}
+    auth_headers: list[str | None] = []
 
     class _FakeResponse:
         def __enter__(self) -> _FakeResponse:
@@ -145,7 +146,7 @@ def test_vlm_extractor_http_request_mock(monkeypatch) -> None:
 
     def _fake_urlopen(req, timeout: float = 0.0):
         captured["url"] = req.full_url
-        captured["auth"] = req.headers.get("Authorization")
+        auth_headers.append(req.headers.get("Authorization"))
         captured["body"] = json.loads(req.data.decode("utf-8"))
         captured["timeout"] = timeout
         return _FakeResponse()
@@ -163,8 +164,17 @@ def test_vlm_extractor_http_request_mock(monkeypatch) -> None:
     entries = VlmTocExtractor().extract([img], cfg)
 
     assert captured["url"] == "https://api.example.com/v1/chat/completions"
-    assert captured["auth"] == "Bearer secret-key"
+    assert auth_headers == ["Bearer secret-key"]
     assert [e.title for e in entries] == ["Chapter 1", "Section 1.1"]
+
+    # OPENAI_API_KEY is only ever sent to api.openai.com.
+    monkeypatch.delenv("CLEAN_SCAN_VLM_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
+    cfg.vlm_api_key = None
+    VlmTocExtractor().extract([img], cfg)
+    cfg.vlm_url = "https://api.openai.com/v1"
+    VlmTocExtractor().extract([img], cfg)
+    assert auth_headers[1:] == [None, "Bearer openai-secret"]
 
 
 def test_ocr_line_grouping_dot_leaders_and_indentation() -> None:
@@ -317,7 +327,8 @@ def test_combined_pipeline_and_standalone_cli_with_toc(tmp_path: Path, monkeypat
         tile_overlap=32,
         binarize="sauvola",
         workers=2,
-        toc=TocConfig(toc_pages="1", body_start_page=3, export_toc=exported_toc),
+        # Input spread 2 becomes output pages 3-4, so printed page 1 lands on output page 3.
+        toc=TocConfig(toc_pages="1", body_start_page=2, export_toc=exported_toc),
     )
     metas, _ = run_pipeline(cfg, restorer=_IdentityRestorer(), toc_extractor=stub)
     assert len(metas) == 4
@@ -388,12 +399,49 @@ def test_combined_pipeline_and_standalone_cli_with_toc(tmp_path: Path, monkeypat
     assert export_only.is_file()
 
 
+def test_apply_toc_reread_on_rerun_and_body_start_counts_input_pages(tmp_path: Path) -> None:
+    in_pdf = _make_mixed_compressed_pdf(tmp_path, num_pages=4)
+    toc_file = tmp_path / "toc.json"
+    export_toc([TocEntry("Old title", 1, None, level=1)], toc_file)
+    out_pdf = tmp_path / "out.pdf"
+    cfg = PipelineConfig(
+        input_pdf=in_pdf,
+        output_pdf=out_pdf,
+        pages="2-4",
+        dpi=72,
+        dewarp="off",
+        tile_size=256,
+        tile_overlap=32,
+        keep_temp=True,
+        work_dir=tmp_path / "work",
+        workers=1,
+        toc=TocConfig(apply_toc=toc_file, body_start_page=3),
+    )
+    run_pipeline(cfg, restorer=_IdentityRestorer())
+    with pikepdf.open(out_pdf) as pk, pk.open_outline() as outline:
+        assert [it.title for it in outline.root] == ["Old title"]
+        # Input page 3 is output page 2 once --pages drops input page 1.
+        assert _dest_page_obj(outline.root[0]) == pk.pages[1].obj
+
+    # An edited ToC file must reach the bookmarks on the next run, not a cached copy.
+    export_toc([TocEntry("New title", 1, None, level=1)], toc_file)
+    cfg.resume = True
+    run_pipeline(cfg, restorer=_IdentityRestorer())
+    with pikepdf.open(out_pdf) as pk, pk.open_outline() as outline:
+        assert [it.title for it in outline.root] == ["New title"]
+
+    assert cfg.toc is not None
+    cfg.toc.body_start_page = 1
+    with pytest.raises(ValueError, match="--body-start must fall within"):
+        run_pipeline(cfg, restorer=_IdentityRestorer())
+
+
 def test_vlm_whitespace_crop_grayscale_and_1280_cap() -> None:
     # 2400x2000 BGR image with huge white outer margins and a 400x300 dark block in center.
     img = np.full((2400, 2000, 3), 255, dtype=np.uint8)
     img[1000:1300, 800:1200] = (30, 80, 160)
 
-    data_url = encode_image_for_vlm(img)
+    data_url = _prepare_vlm_image(img)[0]
     assert data_url.startswith("data:image/jpeg;base64,")
     raw_bytes = base64.b64decode(data_url.split(",", 1)[1])
     decoded = Image.open(BytesIO(raw_bytes))
@@ -404,7 +452,7 @@ def test_vlm_whitespace_crop_grayscale_and_1280_cap() -> None:
     # Large content (> 1280) is scaled down so long edge <= 1280.
     tall = np.full((2560, 1600, 3), 255, dtype=np.uint8)
     tall[50:2500, 50:1550] = 40
-    tall_url = encode_image_for_vlm(tall)
+    tall_url = _prepare_vlm_image(tall)[0]
     tall_bytes = base64.b64decode(tall_url.split(",", 1)[1])
     tall_img = Image.open(BytesIO(tall_bytes))
     assert max(tall_img.size) == 1280

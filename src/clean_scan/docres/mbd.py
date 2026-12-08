@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import shutil
-import urllib.request
 from collections import OrderedDict
 from pathlib import Path
 
@@ -13,49 +10,20 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from tqdm import tqdm
 
-MBD_WEIGHTS_URL = "https://huggingface.co/DaVinciCode/doctra-docres-mbd/resolve/main/mbd.pkl"
+from clean_scan.docres.weights import cache_path, download_once
 
-
-def default_mbd_weights_path() -> Path:
-    """Return the default cache path for the DocRes MBD checkpoint."""
-    env_path = os.environ.get("CLEAN_SCAN_MBD_MODEL_PATH")
-    if env_path:
-        return Path(env_path).expanduser()
-    cache_home = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    return cache_home / "clean_scan" / "mbd.pkl"
+MBD_WEIGHTS_URL = (
+    "https://huggingface.co/DaVinciCode/doctra-docres-mbd/resolve/"
+    "d926648477d8d8db30bd260ee5ce182f7d05a508/mbd.pkl"
+)
+MBD_WEIGHTS_SHA256 = "7c2dc15a6b0e613adf7c3a794891f44caef544b92c5898ac610ae689e9cd9085"
 
 
 def ensure_mbd_weights(weights_path: Path | None = None) -> Path:
     """Ensure MBD weights exist locally, downloading from Hugging Face if missing."""
-    target = weights_path or default_mbd_weights_path()
-    if target.is_file() and target.stat().st_size > 0:
-        return target
-
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_suffix(".pkl.part")
-    try:
-        with urllib.request.urlopen(MBD_WEIGHTS_URL) as response:
-            total = int(response.headers.get("Content-Length", 0)) or None
-            with (
-                tmp_path.open("wb") as out_file,
-                tqdm(
-                    total=total,
-                    unit="B",
-                    unit_scale=True,
-                    unit_divisor=1024,
-                    desc="Downloading mbd.pkl",
-                ) as bar,
-            ):
-                while chunk := response.read(1024 * 64):
-                    out_file.write(chunk)
-                    bar.update(len(chunk))
-        shutil.move(str(tmp_path), str(target))
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    return target
+    target = weights_path or cache_path("CLEAN_SCAN_MBD_MODEL_PATH", "mbd.pkl")
+    return download_once(MBD_WEIGHTS_URL, target, MBD_WEIGHTS_SHA256)
 
 
 class _Bottleneck(nn.Module):
@@ -277,7 +245,7 @@ class MBDMaskPredictor:
 
         resolved = ensure_mbd_weights(weights_path)
         model = DeepLabMBD(num_classes=1, output_stride=16)
-        checkpoint = torch.load(resolved, map_location=self.device, weights_only=False)
+        checkpoint = torch.load(resolved, map_location=self.device, weights_only=True)
         state = checkpoint.get("model_state", checkpoint)
         cleaned: OrderedDict[str, torch.Tensor] = OrderedDict(
             (k[7:] if k.startswith("module.") else k, v) for k, v in state.items()

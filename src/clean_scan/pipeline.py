@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import os
 import queue
@@ -9,7 +10,6 @@ import shutil
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import asdict
 from pathlib import Path
 
 import cv2
@@ -47,13 +47,12 @@ from clean_scan.stages.restore import (
     hybrid_restore,
     maybe_deblur_image,
 )
-from clean_scan.stages.segment import segment_and_binarize
+from clean_scan.stages.segment import despeckle_binary, segment_and_binarize
 from clean_scan.state import (
     JsonlStateStore,
     PipelinePausedError,
     ProgressEvent,
     RunState,
-    StateStore,
     build_run_header,
     deserialize_toc_entries,
     serialize_page_metadata,
@@ -83,9 +82,17 @@ class _GpuJob:
 def _default_work_dir(config: PipelineConfig) -> Path:
     if config.work_dir is not None:
         return config.work_dir
-    if config.temp_dir is not None:
-        return config.temp_dir
     return config.output_pdf.with_name(f"{config.output_pdf.stem}.clean_scan_work")
+
+
+def _remove_work_artifacts(work_dir: Path) -> None:
+    """Delete only files this tool creates, so a user-chosen --work-dir keeps unrelated files."""
+    for name in ("segmented", "encoded"):
+        shutil.rmtree(work_dir / name, ignore_errors=True)
+    for name in ("state.jsonl", ".state.jsonl.tmp", "assembled_raw.pdf"):
+        (work_dir / name).unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        work_dir.rmdir()
 
 
 def _emit_progress(
@@ -113,12 +120,19 @@ def _init_run_state(
     work_dir: Path,
     seg_dir: Path,
     enc_dir: Path,
-    store: StateStore,
+    store: JsonlStateStore,
 ) -> RunState:
     current_header = build_run_header(config)
 
-    if config.force_restart and work_dir.exists():
-        shutil.rmtree(work_dir)
+    if config.force_restart:
+        _remove_work_artifacts(work_dir)
+    elif not config.resume:
+        prior = store.load_state()
+        if prior.header is not None and "completed" not in prior.completed_phases:
+            raise ValueError(
+                f"Unfinished run in {work_dir}: pass --resume to continue "
+                "or --force-restart to start over."
+            )
 
     seg_dir.mkdir(parents=True, exist_ok=True)
     enc_dir.mkdir(parents=True, exist_ok=True)
@@ -133,11 +147,8 @@ def _init_run_state(
                 )
                 store.record_phase("pass2_invalidated", {"clear_toc": clear_toc})
                 state.pass2_completed.clear()
-                state.canvas = None
                 state.completed_phases.discard("pass2")
-                state.completed_phases.discard("assembled")
                 state.phase_data.pop("pass2", None)
-                state.phase_data.pop("assembled", None)
                 if clear_toc:
                     state.completed_phases.discard("toc")
                     state.phase_data.pop("toc", None)
@@ -163,13 +174,12 @@ def run_pipeline(
     toc_extractor: TocExtractor | None = None,
     text_enhancer: SpandrelEnhancer | None = None,
     figure_enhancer: SpandrelEnhancer | None = None,
-    state_store: StateStore | None = None,
     cancel_event: threading.Event | None = None,
     progress_callback: Callable[[ProgressEvent], None] | None = None,
 ) -> tuple[list[PageMetadata], CanonicalCanvas]:
     """Execute the 6-stage restoration pipeline on ``config.input_pdf``.
 
-    Supports pausable, crash-safe resumable runs backed by a single JSONL ``StateStore``,
+    Supports pausable, crash-safe resumable runs backed by a single ``state.jsonl`` log,
     conditional DocRes deblurring, 2x supersampled text anti-aliasing, and optional
     ``spandrel`` super-resolution.
     """
@@ -195,7 +205,7 @@ def run_pipeline(
     work_dir = _default_work_dir(config)
     seg_dir = work_dir / "segmented"
     enc_dir = work_dir / "encoded"
-    store: StateStore = state_store or JsonlStateStore(work_dir / "state.jsonl", work_dir=work_dir)
+    store = JsonlStateStore(work_dir / "state.jsonl", work_dir=work_dir)
     run_state = _init_run_state(config, work_dir, seg_dir, enc_dir, store)
 
     prev_cv_threads = cv2.getNumThreads()
@@ -222,16 +232,25 @@ def run_pipeline(
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            elif config.device == "mps":
+                torch.mps.empty_cache()
 
         toc_entries: list[TocEntry] | None = None
+        body_start_out: int | None = None
         if config.toc is not None:
-            if "toc" in run_state.completed_phases and "entries" in run_state.phase_data.get(
+            if config.toc.body_start_page is not None:
+                # --body-start counts input-PDF pages; bookmarks point at output-PDF pages.
+                body_src = config.toc.body_start_page - 1
+                body_start_out = next(
+                    idx + 1 for idx, meta in enumerate(metas) if meta.source_page_index == body_src
+                )
+            if config.toc.apply_toc is not None:
+                # Re-read on every run so edits to the file reach the bookmarks.
+                toc_entries = load_toc(config.toc.apply_toc)
+            elif "toc" in run_state.completed_phases and "entries" in run_state.phase_data.get(
                 "toc", {}
             ):
                 toc_entries = deserialize_toc_entries(run_state.phase_data["toc"]["entries"])
-            elif config.toc.apply_toc is not None:
-                toc_entries = load_toc(config.toc.apply_toc)
-                store.record_phase("toc", {"entries": serialize_toc_entries(toc_entries)})
             else:
                 toc_src_set = set(toc_src_indices)
                 toc_images: list[np.ndarray] = []
@@ -258,7 +277,7 @@ def run_pipeline(
                         toc_entries,
                         len(metas),
                         page_offset=config.toc.page_offset,
-                        body_start_page=config.toc.body_start_page,
+                        body_start_page=body_start_out,
                     )
                 if config.toc.export_toc is not None:
                     export_toc(toc_entries, config.toc.export_toc)
@@ -277,25 +296,15 @@ def run_pipeline(
             progress_callback=progress_callback,
         )
 
+        # Always re-assemble (cheap) so bookmarks follow the current ToC settings.
         raw_pdf_path = work_dir / "assembled_raw.pdf"
-        if "assembled" not in run_state.completed_phases or not raw_pdf_path.is_file():
-            if cancel_event is not None and cancel_event.is_set():
-                raise PipelinePausedError(
-                    completed=len(metas),
-                    total=len(metas),
-                    work_dir=work_dir,
-                    input_pdf=config.input_pdf,
-                    output_pdf=config.output_pdf,
-                )
-            encoded_paths = [m.encoded_path for m in metas if m.encoded_path is not None]
-            assemble_raw_pdf(
-                encoded_paths,
-                raw_pdf_path,
-                toc_entries=toc_entries,
-                page_offset=config.toc.page_offset if config.toc else None,
-                body_start_page=config.toc.body_start_page if config.toc else None,
-            )
-            store.record_phase("assembled", {"raw_pdf_path": raw_pdf_path})
+        assemble_raw_pdf(
+            [m.encoded_path for m in metas if m.encoded_path is not None],
+            raw_pdf_path,
+            toc_entries=toc_entries,
+            page_offset=config.toc.page_offset if config.toc else None,
+            body_start_page=body_start_out,
+        )
 
         if cancel_event is not None and cancel_event.is_set():
             raise PipelinePausedError(
@@ -318,7 +327,7 @@ def run_pipeline(
         if config.workers > 1:
             cv2.setNumThreads(prev_cv_threads)
         if finished_cleanly and not config.keep_temp:
-            shutil.rmtree(work_dir, ignore_errors=True)
+            _remove_work_artifacts(work_dir)
 
 
 def _reorder_pass1_metas(
@@ -348,7 +357,7 @@ def _run_pass_one_streaming(
     engine: DocResEngine | None,
     text_enhancer: SpandrelEnhancer | None,
     figure_enhancer: SpandrelEnhancer | None,
-    store: StateStore,
+    store: JsonlStateStore,
     run_state: RunState,
     cancel_event: threading.Event | None,
     progress_callback: Callable[[ProgressEvent], None] | None,
@@ -363,6 +372,9 @@ def _run_pass_one_streaming(
             toc_src_indices = parse_page_spec(config.toc.toc_pages, total_pdf_pages)
             if not set(toc_src_indices).issubset(set(selected_indices)):
                 raise ValueError("--toc-pages must fall within the selected --pages range.")
+        body_start = config.toc.body_start_page if config.toc is not None else None
+        if body_start is not None and body_start - 1 not in selected_indices:
+            raise ValueError("--body-start must fall within the selected --pages range.")
     except Exception:
         src_pdf.close()
         raise
@@ -498,9 +510,6 @@ def _run_pass_one_streaming(
                     dpi=config.dpi,
                     text_enhance=config.text_enhance,
                     pre_upscaled_scale=sr_scale,
-                    docres_binarize_fn=(
-                        active_engine.binarize if active_engine is not None else None
-                    ),
                 )
             meta.is_binary = is_binary
             meta.height_px, meta.width_px = seg_img.shape[:2]
@@ -603,19 +612,15 @@ def _run_pass_one_streaming(
                         and use_text_sr
                         and active_text_enhancer is not None
                     ):
+                        sr_scale = active_text_enhancer.scale
+                        if config.binarize != "off":
+                            sr_scale = min(sr_scale, 2)
                         restored = active_text_enhancer.enhance_image(
                             restored,
                             tile_size=config.tile_size,
                             tile_overlap=config.tile_overlap,
+                            out_scale=sr_scale,
                         )
-                        sr_scale = max(1, active_text_enhancer.scale)
-                        if sr_scale > 2 and config.binarize != "off":
-                            target_w = restored.shape[1] * 2 // sr_scale
-                            target_h = restored.shape[0] * 2 // sr_scale
-                            restored = cv2.resize(
-                                restored, (target_w, target_h), interpolation=cv2.INTER_AREA
-                            )
-                            sr_scale = 2
                     elif (
                         meta.page_type in ("plate", "mixed") and active_figure_enhancer is not None
                     ):
@@ -631,8 +636,6 @@ def _run_pass_one_streaming(
                     if config.binarize == "docres" and meta.page_type != "plate":
                         if active_engine is None:
                             raise RuntimeError("DocResEngine required for binarize='docres'")
-                        from clean_scan.stages.segment import despeckle_binary
-
                         raw_bin = active_engine.binarize(restored)
                         eff_dpi = config.dpi * sr_scale
                         max_dust = max(2, int((eff_dpi / 300.0) ** 2 * 3))
@@ -770,7 +773,7 @@ def _run_pass_two_normalize_and_encode(
     enc_dir: Path,
     work_dir: Path,
     config: PipelineConfig,
-    store: StateStore,
+    store: JsonlStateStore,
     run_state: RunState,
     cancel_event: threading.Event | None,
     progress_callback: Callable[[ProgressEvent], None] | None,
@@ -786,7 +789,7 @@ def _run_pass_two_normalize_and_encode(
     remaining = [m for m in metas if m.page_index not in completed_map]
     if not remaining:
         if "pass2" not in run_state.completed_phases:
-            store.record_phase("pass2", {"canvas": asdict(canvas)})
+            store.record_phase("pass2")
         _emit_progress(
             progress_callback,
             ProgressEvent(phase="pass2", completed=len(metas), total=len(metas)),
@@ -857,4 +860,4 @@ def _run_pass_two_normalize_and_encode(
             output_pdf=config.output_pdf,
         )
 
-    store.record_phase("pass2", {"canvas": asdict(canvas)})
+    store.record_phase("pass2")

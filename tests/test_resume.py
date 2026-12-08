@@ -1,10 +1,12 @@
-"""Unit and integration tests for JSONL StateStore, pause/resume, and smart invalidation."""
+"""Unit and integration tests for the JSONL state log, pause/resume, and smart invalidation."""
 
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
+import warnings
 from io import BytesIO
 from pathlib import Path
 
@@ -98,6 +100,12 @@ def test_jsonl_state_store_replay_truncated_tail_and_artifact_verify(tmp_path: P
     assert sorted(replayed.pass1_by_source) == [0, 1]
     assert replayed.pass1_by_source[0][0].segmented_path == seg0
     assert list(replayed.pass2_completed) == [0]
+
+    # The partial line was cut, so the next append lands on its own line and replays cleanly.
+    store.record_pass2_page(1, enc_dir / "page_00001.tiff", "tiff_g4")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert sorted(store.load_state().pass2_completed) == [0, 1]
 
     # Verify stored paths use relative coordinates inside work_dir.
     raw_lines = state_file.read_text(encoding="utf-8").splitlines()
@@ -237,6 +245,10 @@ def test_cancel_event_pause_and_resume_completes_identically_with_spreads(tmp_pa
     assert work_dir is not None
     assert (work_dir / "state.jsonl").is_file()
 
+    # A plain re-run must not silently throw away the paused progress.
+    with pytest.raises(ValueError, match="Unfinished run"):
+        run_pipeline(cfg_pause, restorer=_IdentityRestorer())
+
     # Resume using --resume and verify default work_dir cleans up once finalized.
     cfg_resume = PipelineConfig(
         input_pdf=in_pdf,
@@ -285,15 +297,61 @@ def test_cli_pause_exit_130_and_validation(tmp_path: Path, monkeypatch) -> None:
 
     monkeypatch.setattr("clean_scan.cli.run_pipeline", _pausing_pipeline)
     runner = CliRunner()
-    res = runner.invoke(
-        main,
-        [str(in_pdf), str(out_pdf), "--work-dir", str(work_dir)],
-    )
+    args = [
+        str(in_pdf),
+        str(out_pdf),
+        "--work-dir",
+        str(work_dir),
+        "--margins",
+        "0.25",
+        "--force-restart",
+        "--toc-pages",
+        "1",
+        "--vlm-api-key",
+        "sk-secret",
+    ]
+    monkeypatch.setattr(sys, "argv", ["clean-scan", *args])
+    res = runner.invoke(main, args)
     assert res.exit_code == 130
-    assert "--resume" in res.output
+    # The resume hint repeats every user flag (resume rejects changed settings)...
+    assert "--margins 0.25" in res.output
     assert "--work-dir" in res.output
+    assert res.output.rstrip().endswith("--resume")
+    # ...but never restarts from scratch or prints the API key.
+    assert "--force-restart" not in res.output
+    assert "sk-secret" not in res.output
 
     # --text-enhance neural requires --sr-model.
     bad_sr = runner.invoke(main, [str(in_pdf), "--text-enhance", "neural"])
     assert bad_sr.exit_code == 2
     assert "--sr-model" in bad_sr.output
+
+
+def test_cleanup_and_force_restart_keep_unrelated_work_dir_files(tmp_path: Path) -> None:
+    in_pdf = tmp_path / "book.pdf"
+    _make_pdf(in_pdf, num_pages=1)
+    work_dir = tmp_path / "shared"
+    work_dir.mkdir()
+    notes = work_dir / "notes.txt"
+    notes.write_text("mine")
+    cfg = PipelineConfig(
+        input_pdf=in_pdf,
+        output_pdf=tmp_path / "out.pdf",
+        dpi=100,
+        dewarp="off",
+        deblur="off",
+        tile_size=256,
+        tile_overlap=32,
+        keep_temp=True,
+        work_dir=work_dir,
+        workers=1,
+    )
+    run_pipeline(cfg, restorer=_IdentityRestorer())
+    assert (work_dir / "state.jsonl").is_file()
+
+    # --force-restart and the final cleanup delete only clean-scan's own files.
+    cfg.keep_temp = False
+    cfg.force_restart = True
+    run_pipeline(cfg, restorer=_IdentityRestorer())
+    assert [p.name for p in work_dir.iterdir()] == ["notes.txt"]
+    assert notes.read_text() == "mine"

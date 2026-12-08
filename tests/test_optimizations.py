@@ -49,7 +49,7 @@ def test_tile_gating_passthrough_and_ordering() -> None:
     assert is_tile_dirty(tiles[-1]) is True
 
     restorer = _RecordingRestorer()
-    out = hybrid_restore(img, restorer, tile_size=512, tile_overlap=64, gate_clean_tiles=True)
+    out = hybrid_restore(img, restorer, tile_size=512, tile_overlap=64)
     # Clean left tile was gated out; only dirty tiles were restored.
     assert len(restorer.received_tiles) < len(tiles)
     assert out.shape == img.shape
@@ -173,7 +173,7 @@ def test_blank_page_skips_segmented_disk_io(tmp_path: Path) -> None:
             dewarp="off",
             binarize=binarize_mode,  # type: ignore[arg-type]
             keep_temp=True,
-            temp_dir=work_dir,
+            work_dir=work_dir,
             workers=2,
         )
         metas, _ = run_pipeline(cfg, restorer=_RecordingRestorer())

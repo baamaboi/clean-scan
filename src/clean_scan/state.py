@@ -1,4 +1,4 @@
-"""Crash-safe JSONL run state persistence and pluggable StateStore interfaces."""
+"""Crash-safe JSONL run state persistence for pause and resume."""
 
 from __future__ import annotations
 
@@ -9,10 +9,9 @@ import threading
 import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
 from clean_scan.models import EncodedFormat, PageMetadata, PageSide, PageType, PipelineConfig
-from clean_scan.stages.normalize import CanonicalCanvas
 from clean_scan.toc.models import TocConfig, TocEntry
 
 _EDGE_HASH_BYTES = 64 * 1024
@@ -52,42 +51,13 @@ class PipelinePausedError(Exception):
 
 @dataclass(slots=True)
 class RunState:
-    """In-memory state reconstructed by replaying a ``StateStore`` log."""
+    """In-memory state reconstructed by replaying ``state.jsonl``."""
 
     header: dict[str, Any] | None = None
     pass1_by_source: dict[int, list[PageMetadata]] = field(default_factory=dict)
     pass2_completed: dict[int, tuple[Path, EncodedFormat]] = field(default_factory=dict)
-    canvas: CanonicalCanvas | None = None
     completed_phases: set[str] = field(default_factory=set)
     phase_data: dict[str, dict[str, Any]] = field(default_factory=dict)
-
-
-class StateStore(Protocol):
-    """Pluggable state backend for CLI JSONL files or external DB-backed schedulers."""
-
-    def load_header(self) -> dict[str, Any] | None:
-        """Return the stored run header, or None if no run has been recorded."""
-        ...
-
-    def write_header(self, header: dict[str, Any]) -> None:
-        """Persist the run header at the start of a fresh run."""
-        ...
-
-    def record_pass1_source_page(self, source_page_index: int, metas: list[PageMetadata]) -> None:
-        """Commit all Pass 1 logical pages generated from ``source_page_index``."""
-        ...
-
-    def record_pass2_page(self, page_index: int, encoded_path: Path, encoded_format: str) -> None:
-        """Commit one Pass 2 normalized & encoded page."""
-        ...
-
-    def record_phase(self, phase: str, data: dict[str, Any] | None = None) -> None:
-        """Commit a named pipeline phase milestone with optional metadata."""
-        ...
-
-    def load_state(self) -> RunState:
-        """Replay stored records into a coherent ``RunState``."""
-        ...
 
 
 def compute_pdf_fingerprint(pdf_path: Path) -> dict[str, Any]:
@@ -259,7 +229,7 @@ def deserialize_toc_entries(raw: list[dict[str, Any]]) -> list[TocEntry]:
 
 
 def verify_run_state_artifacts(state: RunState) -> None:
-    """Invalidate any recorded Pass 1 / Pass 2 / assembly items missing on disk."""
+    """Invalidate any recorded Pass 1 / Pass 2 items missing on disk."""
     for src_idx, metas in list(state.pass1_by_source.items()):
         missing = any(
             m.page_type != "blank" and (m.segmented_path is None or not m.segmented_path.is_file())
@@ -269,22 +239,15 @@ def verify_run_state_artifacts(state: RunState) -> None:
             del state.pass1_by_source[src_idx]
             state.completed_phases.discard("pass1")
             state.completed_phases.discard("pass2")
-            state.completed_phases.discard("assembled")
 
     for page_idx, (enc_path, _fmt) in list(state.pass2_completed.items()):
         if not enc_path.is_file():
             del state.pass2_completed[page_idx]
             state.completed_phases.discard("pass2")
-            state.completed_phases.discard("assembled")
-
-    if "assembled" in state.completed_phases:
-        raw_path_str = state.phase_data.get("assembled", {}).get("raw_pdf_path")
-        if not raw_path_str or not Path(raw_path_str).is_file():
-            state.completed_phases.discard("assembled")
 
 
 class JsonlStateStore:
-    """Crash-safe, thread-safe single-JSONL-file ``StateStore`` implementation."""
+    """Crash-safe, thread-safe append-only ``state.jsonl`` run log."""
 
     def __init__(self, path: Path, work_dir: Path | None = None) -> None:
         self.path = path
@@ -312,11 +275,6 @@ class JsonlStateStore:
                 os.fsync(f.fileno())
             os.replace(tmp_path, self.path)
 
-    def load_header(self) -> dict[str, Any] | None:
-        """Return stored header from ``state.jsonl`` or None if absent/empty."""
-        state = self.load_state()
-        return state.header
-
     def record_pass1_source_page(self, source_page_index: int, metas: list[PageMetadata]) -> None:
         """Append completed Pass 1 metadata records for one source page."""
         self._append_record(
@@ -340,37 +298,30 @@ class JsonlStateStore:
 
     def record_phase(self, phase: str, data: dict[str, Any] | None = None) -> None:
         """Append a phase completion marker with optional JSON metadata."""
-        encoded_data: dict[str, Any] | None = None
-        if data is not None:
-            encoded_data = dict(data)
-            if "raw_pdf_path" in encoded_data and isinstance(encoded_data["raw_pdf_path"], Path):
-                encoded_data["raw_pdf_path"] = _encode_rel_path(
-                    encoded_data["raw_pdf_path"], self.work_dir
-                )
-        self._append_record({"type": "phase", "phase": phase, "data": encoded_data})
+        self._append_record({"type": "phase", "phase": phase, "data": data})
 
     def load_state(self) -> RunState:
-        """Replay ``state.jsonl`` safely, ignoring only a truncated trailing line."""
+        """Replay ``state.jsonl``; a record counts only once its trailing newline is on disk."""
         state = RunState()
         if not self.path.is_file():
             return state
 
         with self._lock:
-            raw_text = self.path.read_text(encoding="utf-8", errors="replace")
+            raw = self.path.read_bytes()
+            committed = raw.rfind(b"\n") + 1
+            if committed < len(raw):
+                # Cut the crashed partial write so later appends start on a fresh line.
+                os.truncate(self.path, committed)
+        if committed < len(raw):
+            warnings.warn(
+                f"Ignoring truncated trailing line in {self.path}.", UserWarning, stacklevel=2
+            )
 
-        lines = [ln for ln in raw_text.splitlines() if ln.strip()]
-        total_lines = len(lines)
-        for idx, line in enumerate(lines):
+        lines = raw[:committed].decode("utf-8", errors="replace").splitlines()
+        for idx, line in enumerate(ln for ln in lines if ln.strip()):
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError as exc:
-                if idx == total_lines - 1:
-                    warnings.warn(
-                        f"Ignoring truncated trailing line in {self.path}: {exc}",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-                    break
                 raise ValueError(f"Corrupt record at line {idx + 1} in {self.path}: {exc}") from exc
 
             rec_type = rec.get("type")
@@ -391,30 +342,12 @@ class JsonlStateStore:
                 pdata = rec.get("data") or {}
                 if phase == "pass2_invalidated":
                     state.pass2_completed.clear()
-                    state.canvas = None
                     state.completed_phases.discard("pass2")
-                    state.completed_phases.discard("assembled")
                     state.phase_data.pop("pass2", None)
-                    state.phase_data.pop("assembled", None)
                     if pdata.get("clear_toc", True):
                         state.completed_phases.discard("toc")
                         state.phase_data.pop("toc", None)
                     continue
-                if "raw_pdf_path" in pdata and isinstance(pdata["raw_pdf_path"], str):
-                    resolved_raw = _decode_rel_path(pdata["raw_pdf_path"], self.work_dir)
-                    if resolved_raw is not None:
-                        pdata = {**pdata, "raw_pdf_path": str(resolved_raw)}
-                if "canvas" in pdata and isinstance(pdata["canvas"], dict):
-                    cd = pdata["canvas"]
-                    state.canvas = CanonicalCanvas(
-                        content_width=int(cd["content_width"]),
-                        content_height=int(cd["content_height"]),
-                        canvas_width=int(cd["canvas_width"]),
-                        canvas_height=int(cd["canvas_height"]),
-                        margin_px=int(cd["margin_px"]),
-                        gutter_px=int(cd["gutter_px"]),
-                        base_dpi=int(cd.get("base_dpi", 0)),
-                    )
                 if phase == "pass1" and isinstance(pdata.get("metas"), list):
                     rebuilt: dict[int, list[PageMetadata]] = {}
                     for m_dict in pdata["metas"]:

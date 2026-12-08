@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw
 
 from clean_scan.models import PageMetadata, PipelineConfig
 from clean_scan.pipeline import run_pipeline
-from clean_scan.stages.compress import assemble_pdf, encode_page
+from clean_scan.stages.compress import assemble_raw_pdf, encode_page
 from clean_scan.stages.enhance import SpandrelEnhancer, enhance_figures_ssaa
 from clean_scan.stages.normalize import (
     compute_canonical_canvas,
@@ -162,7 +162,7 @@ def test_supersample_2x_preserves_physical_pdf_page_size(tmp_path: Path) -> None
     p_plate = encode_page(norm_plate, meta_plate, enc_dir, dpi=dpi)
 
     out_pdf = tmp_path / "physical_match.pdf"
-    assemble_pdf([p_ss, p_1x, p_plate], out_pdf, run_ocr=False)
+    assemble_raw_pdf([p_ss, p_1x, p_plate], out_pdf)
 
     doc = pdfium.PdfDocument(out_pdf)
     try:
@@ -236,6 +236,10 @@ def test_spandrel_lazy_import_error_and_mocked_tiled_gpu_execution(
     upscaled = enhancer.enhance_image(img, tile_size=128, tile_overlap=16)
     assert upscaled.shape == (320, 360, 3)
     assert any(c[0] == "forward" for c in loader_calls)
+    # out_scale shrinks each tile before blending; the result keeps the requested size.
+    same_size = enhancer.enhance_image(img, tile_size=128, tile_overlap=16, out_scale=1)
+    assert same_size.shape == (160, 180, 3)
+    assert np.abs(same_size.astype(np.int16) - img.astype(np.int16)).mean() < 8
 
     # Verify figure SSAA crops graphics region and downsamples back cleanly.
     mixed = np.full((320, 320, 3), 245, dtype=np.uint8)

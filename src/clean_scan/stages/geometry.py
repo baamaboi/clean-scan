@@ -5,9 +5,6 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from clean_scan.docres.engine import DocResEngine
-from clean_scan.models import DewarpMode, PageMetadata
-
 
 def estimate_skew_angle(img_bgr: np.ndarray, max_angle: float = 5.0) -> float:
     """Estimate page skew angle in degrees within ``[-max_angle, +max_angle]``.
@@ -125,32 +122,3 @@ def estimate_page_curvature(img_bgr: np.ndarray) -> float:
     if len(line_curvatures) < 3:
         return 0.0
     return float(np.median(line_curvatures))
-
-
-def correct_geometry(
-    img_bgr: np.ndarray,
-    meta: PageMetadata,
-    dewarp_mode: DewarpMode,
-    engine: DocResEngine | None = None,
-) -> np.ndarray:
-    """Apply deskewing and conditional DocRes dewarping to ``img_bgr``."""
-    if meta.page_type == "blank":
-        return img_bgr
-
-    angle = estimate_skew_angle(img_bgr)
-    meta.skew_angle = angle
-    out = deskew_image(img_bgr, angle)
-
-    should_dewarp = False
-    if dewarp_mode == "on":
-        should_dewarp = True
-    elif dewarp_mode == "auto":
-        should_dewarp = estimate_page_curvature(out) > AUTO_DEWARP_THRESHOLD
-
-    if should_dewarp:
-        if engine is None:
-            raise ValueError("DocResEngine is required when dewarping is triggered.")
-        out = engine.dewarp(out)
-        meta.dewarped = True
-
-    return out

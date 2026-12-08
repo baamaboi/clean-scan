@@ -29,10 +29,17 @@ All runtime dependencies below are imported dynamically by `clean-scan` rather t
 | `pikepdf` | `10.18.4` | MPL-2.0 | Weak file-level copyleft (wraps `qpdf` under Apache-2.0); compatible with MIT |
 | `pillow` | `13.0.0` | MIT-CMU | Permissive |
 | `pypdfium2` | `5.15.2` | BSD-3-Clause AND Apache-2.0 (+ dependency notices) | Permissive (PDFium & bundled libraries) |
-| `scikit-image` | `0.26.0` | BSD-3-Clause | Permissive (transitive `scipy`, `tifffile`, `imageio`, `networkx` are BSD-2/3-Clause) |
 | `torch` | `2.15.0` | BSD-3-Clause / Apache-2.0 / MIT (and CUDA notices) | On CUDA systems, PyTorch pulls in `nvidia-*` runtime wheels under `LicenseRef-NVIDIA-Proprietary` (`NVIDIA Proprietary Software`) |
 | `tqdm` | `4.70.1` | MPL-2.0 AND MIT | Dual-licensed permissive/file-copyleft |
 | `spandrel` *(optional `[sr]`)* | `0.4.2` | MIT | Permissive (`safetensors` is Apache-2.0, `torchvision` is BSD; user-supplied SR checkpoints carry their own upstream licenses) |
+
+## Development-Only Dependencies
+
+Used by the test suite only, never installed with `clean-scan`:
+
+| Package | Version Audited | License | Notes |
+| --- | --- | --- | --- |
+| `scikit-image` | `0.26.0` | BSD-3-Clause | Reference Sauvola threshold for a parity test (transitive `scipy`, `tifffile`, `imageio`, `networkx` are BSD-2/3-Clause) |
 
 ## Optional External CLI Tools
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Protocol
 
 import cv2
@@ -175,26 +174,19 @@ def hybrid_restore(
     *,
     tile_size: int = 512,
     tile_overlap: int = 64,
-    tile_batch_fn: Callable[[list[np.ndarray]], list[np.ndarray]] | None = None,
-    gate_clean_tiles: bool = True,
 ) -> np.ndarray:
-    """Run global low-frequency illumination removal + local Hann-blended tile restoration."""
+    """Run global illumination removal, then restore only dirty tiles with Hann blending."""
     illum_corrected = restorer.restore_global_illumination(img_bgr)
     h, w = illum_corrected.shape[:2]
     boxes = compute_tile_boxes(h, w, tile_size=tile_size, tile_overlap=tile_overlap)
     tiles = [illum_corrected[y0:y1, x0:x1] for y0, y1, x0, x1 in boxes]
-
-    infer_fn = tile_batch_fn or restorer.restore_tiles
-    if not gate_clean_tiles:
-        restored_tiles = infer_fn(tiles)
-        return blend_tiles(h, w, boxes, restored_tiles)
 
     dirty_indices = [idx for idx, tile in enumerate(tiles) if is_tile_dirty(tile)]
     if not dirty_indices:
         return illum_corrected
 
     dirty_tiles = [tiles[idx] for idx in dirty_indices]
-    restored_dirty = infer_fn(dirty_tiles)
+    restored_dirty = restorer.restore_tiles(dirty_tiles)
     if len(restored_dirty) != len(dirty_indices):
         raise ValueError("Restorer returned mismatched number of restored tiles.")
 
@@ -254,8 +246,7 @@ def maybe_deblur_image(
         return img_bgr, False
 
     if deblur_mode == "auto" and estimate_blur_score(img_bgr) >= blur_threshold:
-        # Still allow per-tile deblur if local regions are blurry? Wait: check page first;
-        # if whole page is sharp, skip overhead cleanly; otherwise run per-tile gating.
+        # A sharp page skips deblurring; blurry pages are gated per tile below.
         return img_bgr, False
 
     h, w = img_bgr.shape[:2]

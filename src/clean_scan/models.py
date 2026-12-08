@@ -40,7 +40,6 @@ class PipelineConfig:
     workers: int = 4
     ocr: bool = False
     keep_temp: bool = False
-    temp_dir: Path | None = None
     work_dir: Path | None = None
     resume: bool = False
     force_restart: bool = False
@@ -60,12 +59,7 @@ class PageMetadata:
     source_page_index: int
     side: PageSide = "full"
     page_type: PageType = "text"
-    raw_path: Path | None = None
-    geometry_path: Path | None = None
-    restored_path: Path | None = None
     segmented_path: Path | None = None
-    mask_path: Path | None = None
-    normalized_path: Path | None = None
     encoded_path: Path | None = None
     encoded_format: EncodedFormat = "jpeg"
     is_binary: bool = False

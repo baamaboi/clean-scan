@@ -11,7 +11,7 @@ import pypdfium2 as pdfium
 from PIL import Image
 
 from clean_scan.models import PageMetadata, PipelineConfig
-from clean_scan.stages.compress import assemble_pdf, encode_page
+from clean_scan.stages.compress import assemble_raw_pdf, encode_page
 from clean_scan.stages.geometry import (
     AUTO_DEWARP_THRESHOLD,
     deskew_image,
@@ -196,7 +196,7 @@ def test_compress_ccitt_g4_and_jpeg_assembly(tmp_path: Path) -> None:
     assert m1.encoded_format == "jpeg"
 
     out_pdf = tmp_path / "book.pdf"
-    assemble_pdf([p0, p1], out_pdf, run_ocr=False)
+    assemble_raw_pdf([p0, p1], out_pdf)
     doc = pdfium.PdfDocument(out_pdf)
     try:
         assert len(doc) == 2

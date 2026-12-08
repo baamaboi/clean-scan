@@ -5,7 +5,7 @@ Hybrid (deterministic + [DocRes](https://github.com/ZZZHANG-jx/DocRes) neural) s
 ## Features
 
 - **Bounded streaming pipeline** (`pipeline.py`): CPU worker pools for PDF rasterization, geometry, segmentation, and encoding feed a single bounded GPU queue and stream atomic artifacts to disk so large books stay within RAM and VRAM limits.
-- **Pausable, crash-safe & resumable execution (`state.py`)**: Persists per-page progress to a single append-only `state.jsonl` file (`--resume`, `--work-dir`, `--force-restart`) with two-stage `Ctrl+C` graceful pausing, crash-tolerant trailing-line replay, smart Pass 1 vs. Pass 2 invalidation, and pluggable `StateStore` / `cancel_event` / `progress_callback` seams.
+- **Pausable, crash-safe & resumable execution (`state.py`)**: Persists per-page progress to a single append-only `state.jsonl` file (`--resume`, `--work-dir`, `--force-restart`) with two-stage `Ctrl+C` graceful pausing, crash-tolerant trailing-line replay, smart Pass 1 vs. Pass 2 invalidation, and `cancel_event` / `progress_callback` seams.
 - **Six-stage restoration**:
   1. **Ingest (`stages/ingest.py`)** — Direct BGR rasterization via `pypdfium2` (with pixel-unit MediaBox scaling guard), optional two-page spread splitting along the spine gutter, deterministic dark border cropping, and page classification (`blank`, `text`, `mixed`, `plate`).
   2. **Geometry (`stages/geometry.py`)** — Projection-variance deskewing (`±5°`) and nonlinear text-line curvature-gated DocRes MBD dewarping (`auto|on|off`).
@@ -32,7 +32,7 @@ uv sync --extra sr
 
 ### Model Weights & Environment Variables
 
-DocRes checkpoints are downloaded automatically on first use and cached under `$XDG_CACHE_HOME/clean_scan/` (default `~/.cache/clean_scan/`):
+DocRes checkpoints are downloaded automatically on first use from a pinned upstream commit, checked against a fixed SHA-256, and cached under `$XDG_CACHE_HOME/clean_scan/` (default `~/.cache/clean_scan/`):
 
 - `docres.pkl` (Restormer restoration weights, ~175 MiB) — overridable via `CLEAN_SCAN_MODEL_PATH`
 - `mbd.pkl` (DeepLabv3+ MBD mask weights, ~680 MiB, fetched lazily only when dewarping runs) — overridable via `CLEAN_SCAN_MBD_MODEL_PATH`
@@ -43,7 +43,7 @@ Optional VLM defaults for `--toc-method vlm` can also be set via environment var
 - `CLEAN_SCAN_VLM_URL` (default `http://localhost:11434/v1`)
 - `CLEAN_SCAN_VLM_MODEL` (default `qwen3-vl:4b`)
 - `CLEAN_SCAN_VLM_MAX_CONTEXT` (default `4096`)
-- `CLEAN_SCAN_VLM_API_KEY` (or `OPENAI_API_KEY`) for cloud OpenAI-compatible APIs
+- `CLEAN_SCAN_VLM_API_KEY` for cloud OpenAI-compatible APIs (`OPENAI_API_KEY` is used only when the VLM URL points at `api.openai.com`)
 
 > **Tip:** If a local thinking/reasoning VLM spends all `--vlm-max-context` tokens on internal reasoning, increase `--vlm-max-context` (e.g. `16384` or `32768`) or switch `--vlm-model` to a non-thinking vision model.
 
@@ -139,13 +139,13 @@ Part I: Foundations |
 | `--binarize [sauvola\|docres\|mixed\|off]` | `mixed` | Binarization strategy for text vs. mixed/plate pages |
 | `--margins FLOAT` | `0.5` | Top, bottom, and outer page margins in inches |
 | `--gutter-margin FLOAT` | `--margins` | Inner gutter margin in inches (alternating odd/even) |
-| `--device [auto\|cuda\|cpu]` | `auto` | Compute device for DocRes inference |
+| `--device [auto\|cuda\|mps\|cpu]` | `auto` | Compute device for neural inference (`auto` = CUDA if available, else CPU; `mps` = Apple GPU, opt-in: faster than CPU for tiles up to ~384 px but ~2x slower at the default 512 px on an 8 GB M2) |
 | `--workers INT` | `4` | CPU worker threads for ingestion, segmentation, and encoding |
 | `--ocr` | `false` | Run `ocrmypdf --optimize 3` for JBIG2 + OCR layer if `ocrmypdf` is on `PATH` |
 | `--keep-temp` | `false` | Keep intermediate artifacts in the work directory |
-| `--resume` | `false` | Resume an interrupted run from `state.jsonl` (first `Ctrl+C` pauses cleanly after in-flight pages; second `Ctrl+C` force-quits) |
-| `--work-dir PATH` | `<output_stem>.clean_scan_work` | Work directory for `state.jsonl` and intermediate artifacts |
-| `--force-restart` | `false` | Wipe existing work directory state and restart from page 1 |
+| `--resume` | `false` | Resume an interrupted run from `state.jsonl` (first `Ctrl+C` pauses cleanly after in-flight pages and prints the exact resume command; second `Ctrl+C` force-quits). A work directory holding an unfinished run requires `--resume` or `--force-restart` |
+| `--work-dir PATH` | `<output_stem>.clean_scan_work` | Work directory for `state.jsonl` and intermediate artifacts (cleanup deletes only files clean-scan creates there) |
+| `--force-restart` | `false` | Discard saved progress in the work directory and restart from page 1 |
 
 ### Table of Contents & Bookmarking Options (`clean` and `index`)
 
@@ -153,13 +153,13 @@ Part I: Foundations |
 | --- | --- | --- |
 | `--toc-pages TEXT` | `None` | 1-based page numbers/ranges containing the Table of Contents (e.g. `5-8`); adds a top-level `Contents` bookmark at the first ToC page |
 | `--toc-method [vlm\|ocr]` | `vlm` | Extraction backend: OpenAI-compatible vision model (`vlm`) or `pypdfium2`/`tesseract` layout heuristics (`ocr`) |
-| `--body-start INT` | `None` | 1-based PDF page where printed page `1` starts (`offset = P - 1`) |
-| `--page-offset INT` | `None` | Explicit integer offset added to printed pages (`pdf_page = printed_page + N`; mutually exclusive with `--body-start`; defaults to `0` with a warning if neither is set) |
+| `--body-start INT` | `None` | 1-based input-PDF page where printed page `1` starts (`offset = P - 1`); `clean` maps it through `--pages` and `--split-spreads` to the output PDF, so it must fall inside `--pages` |
+| `--page-offset INT` | `None` | Explicit integer offset added to printed pages, counted in output-PDF pages (`pdf_page = printed_page + N`; mutually exclusive with `--body-start`; defaults to `0` with a warning if neither is set) |
 | `--export-toc PATH` | `None` | Save extracted ToC entries (with Unicode-normalized math titles and resolved `pdf_page` when `--body-start` or `--page-offset` is provided) to an editable `.json` or `.txt` file (`index` exits without modifying the PDF if `OUTPUT_PDF` is omitted) |
 | `--apply-toc PATH` | `None` | Skip ToC extraction and inject bookmarks directly from an edited `.json` or `.txt` file (uses stored `pdf_page` values, fills unnumbered headings from their first following entry, normalizes LaTeX math titles to Unicode, or recomputes targets if `--body-start`/`--page-offset` is passed) |
 | `--vlm-url TEXT` | `http://localhost:11434/v1` | OpenAI-compatible vision API base URL (or `CLEAN_SCAN_VLM_URL`) |
 | `--vlm-model TEXT` | `qwen3-vl:4b` | Vision model name for `--toc-method vlm` (or `CLEAN_SCAN_VLM_MODEL`) |
-| `--vlm-api-key TEXT` | `None` | Bearer API key for cloud vision providers (or `CLEAN_SCAN_VLM_API_KEY` / `OPENAI_API_KEY`) |
+| `--vlm-api-key TEXT` | `None` | Bearer API key for cloud vision providers (or `CLEAN_SCAN_VLM_API_KEY`; `OPENAI_API_KEY` is sent only to `api.openai.com`) |
 | `--vlm-max-context INT` | `4096` | Max context window tokens for adaptive VLM page chunking (or `CLEAN_SCAN_VLM_MAX_CONTEXT`) |
 | `--dpi INT` (`index` only) | `200` | Rasterization DPI when `index` extracts ToC from scanned page images |
 | `--clear-toc` (`index` only) | `false` | Strip existing PDF bookmarks only and write to `OUTPUT_PDF` (default `<stem>_notoc.pdf`; mutually exclusive with `--toc-pages`, `--apply-toc`, `--export-toc`) |

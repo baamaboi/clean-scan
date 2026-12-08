@@ -54,10 +54,7 @@ def encode_page(
 
     target = out_dir / f"page_{meta.page_index:05d}.jpg"
     tmp_target = out_dir / f".page_{meta.page_index:05d}.jpg.tmp"
-    if img.ndim == 2:
-        rgb = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
-    else:
-        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
     try:
         Image.fromarray(rgb, mode="RGB").save(
             tmp_target,
@@ -176,34 +173,3 @@ def finalize_pdf(
     except Exception:
         ocr_tmp.unlink(missing_ok=True)
         raise
-
-
-def assemble_pdf(
-    encoded_paths: list[Path],
-    output_pdf: Path,
-    *,
-    run_ocr: bool = False,
-    toc_entries: list[TocEntry] | None = None,
-    page_offset: int | None = None,
-    body_start_page: int | None = None,
-) -> None:
-    """Assemble encoded CCITT Group 4 TIFF / JPEG streams into one PDF without re-encoding."""
-    with tempfile.NamedTemporaryFile(
-        dir=output_pdf.parent,
-        prefix=f".{output_pdf.stem}_raw_",
-        suffix=".pdf",
-        delete=False,
-    ) as tmp_raw:
-        raw_tmp = Path(tmp_raw.name)
-    output_pdf.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        assemble_raw_pdf(
-            encoded_paths,
-            raw_tmp,
-            toc_entries=toc_entries,
-            page_offset=page_offset,
-            body_start_page=body_start_page,
-        )
-        finalize_pdf(raw_tmp, output_pdf, run_ocr=run_ocr)
-    finally:
-        raw_tmp.unlink(missing_ok=True)

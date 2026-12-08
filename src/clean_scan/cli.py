@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import inspect
 import shlex
 import signal
+import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -45,13 +45,16 @@ def _add_toc_options[F: Callable[..., object]](func: F) -> F:
             "--body-start",
             default=None,
             type=click.IntRange(min=1),
-            help="1-based PDF page where printed page 1 begins (sets offset = P - 1).",
+            help="1-based input-PDF page where printed page 1 begins (sets offset = P - 1).",
         ),
         click.option(
             "--page-offset",
             default=None,
             type=int,
-            help="Integer offset added to printed page numbers (pdf_page = printed_page + N).",
+            help=(
+                "Integer offset added to printed page numbers, counted in output-PDF pages "
+                "(pdf_page = printed_page + N)."
+            ),
         ),
         click.option(
             "--export-toc",
@@ -280,10 +283,10 @@ def main(ctx: click.Context) -> None:
 )
 @click.option(
     "--device",
-    type=click.Choice(["auto", "cuda", "cpu"], case_sensitive=False),
+    type=click.Choice(["auto", "cuda", "mps", "cpu"], case_sensitive=False),
     default="auto",
     show_default=True,
-    help="Compute device for DocRes neural inference.",
+    help="Compute device for neural inference (auto: CUDA, else CPU; mps: Apple GPU, opt-in).",
 )
 @click.option(
     "--workers",
@@ -320,7 +323,7 @@ def main(ctx: click.Context) -> None:
     "--force-restart",
     is_flag=True,
     default=False,
-    help="Wipe existing work directory state and restart from page 1.",
+    help="Discard saved progress in the work directory and restart from page 1.",
 )
 @_add_toc_options
 def clean_cmd(
@@ -433,23 +436,16 @@ def clean_cmd(
         signal.signal(signal.SIGINT, _handle_sigint)
 
     try:
-        params = inspect.signature(run_pipeline).parameters
-        if "cancel_event" in params:
-            metas, canvas = run_pipeline(config, cancel_event=cancel_event)
-        else:
-            metas, canvas = run_pipeline(config)
+        metas, canvas = run_pipeline(config, cancel_event=cancel_event)
     except PipelinePausedError as paused:
-        resume_parts = [
-            "clean-scan clean",
-            shlex.quote(str(input_pdf)),
-            shlex.quote(str(target)),
-            "--resume",
-        ]
-        if work_dir is not None:
-            resume_parts.extend(["--work-dir", shlex.quote(str(work_dir))])
+        # Repeat the user's own flags: resume refuses a run whose settings changed.
+        args = [a for a in sys.argv[1:] if a not in ("--force-restart", "--resume")]
+        if vlm_api_key:  # keep the secret out of terminal logs
+            args = [a.replace(vlm_api_key, "<api-key>") for a in args]
+        resume_cmd = shlex.join(["clean-scan", *args, "--resume"])
         click.echo(
             f"\nPaused cleanly at {paused.completed}/{paused.total} "
-            f"(work dir: {paused.work_dir}). Resume with:\n  {' '.join(resume_parts)}",
+            f"(work dir: {paused.work_dir}). Resume with:\n  {resume_cmd}",
             err=True,
         )
         raise SystemExit(130) from None
