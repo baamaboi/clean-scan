@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "Clean scanned PDFs using DocRes and pypdfium2"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 dependencies = [
     "click>=8.1.7",
     "einops>=0.8.0",

@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import builtins
 import sys
 import threading
 import types
 from io import BytesIO
 from pathlib import Path
-from typing import Any
 
 import cv2
 import numpy as np
@@ -194,23 +192,14 @@ def test_spandrel_lazy_import_error_and_mocked_tiled_gpu_execution(
     tmp_path: Path, monkeypatch
 ) -> None:
     # 1. Missing spandrel produces clear ValueError with install instructions.
-    real_import = builtins.__import__
-
-    def _block_spandrel(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "spandrel":
-            raise ImportError("No module named 'spandrel'")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.delitem(sys.modules, "spandrel", raising=False)
-    monkeypatch.setattr(builtins, "__import__", _block_spandrel)
+    monkeypatch.setitem(sys.modules, "spandrel", None)
 
     dummy_model = tmp_path / "text_2x.pth"
     dummy_model.write_bytes(b"weights")
     with pytest.raises(ValueError, match="uv sync --extra sr"):
         SpandrelEnhancer(dummy_model, device="cpu")
 
-    # Restore real __import__ and install a fake spandrel module for tiled execution verification.
-    monkeypatch.setattr(builtins, "__import__", real_import)
+    # Install a fake spandrel module for tiled execution verification.
     loader_calls: list[tuple[str, tuple[int, ...], str]] = []
 
     class _FakeTorchModel(torch.nn.Module):

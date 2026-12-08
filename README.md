@@ -172,3 +172,7 @@ uv run ruff check .
 uv run ruff format --check .
 uv run pyrefly check
 ```
+
+## License
+
+`clean-scan` is licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for adapted code attributions (`DocRes`, `Restormer`) and dependency licenses (including `img2pdf` under LGPL-3.0 and `pikepdf` under MPL-2.0).
